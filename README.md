@@ -227,6 +227,21 @@ LINUXDO_REDIRECT_URI=
 - `GET /api/export/predictors/<id>/signals?view=execution`
 - `GET /api/export/predictors/<id>/signals?view=analysis`
 - `GET /api/export/predictors/<id>/performance`
+- `GET /api/export/consensus/pc28/signals`
+- `GET /api/export/consensus/pc28/best-pair-signals`
+
+信号接口（不含 `/performance`）返回弱 `ETag`。调用方可将它原样放入下一次
+`If-None-Match` 请求头，信号内容不变时返回无响应体的 `304`。每次请求仍校验权限、
+外部来源有效性与当前预测；共识响应中的请求生成时间不参与版本比较。
+
+共识导出先检查当期字段是否全池到齐，再计算目标字段所需统计。历史缓存按数据库、
+方案池、字段、窗口及已结算数据版本隔离，有容量上限，并合并相同统计的并发计算。
+SQLite 触发器使结算、修正、删除立即失效；滚动窗口最早样本过期时也重新计算。
+待结算预测每次重新读取，同一期晚到的 AI/外部预测无需等待缓存超时。
+
+启动时 `Database.init_db()` 自动创建数字期号索引、历史查询联合索引和历史版本表/触发器。
+部署时先更新并重启 AITradingSimulator，再更新调用方；旧调用方仍能正常读取 `200` JSON。
+该优化不改变预测间隔、历史窗口、信号 ID 或出信号阈值。
 
 ## 预测流程
 

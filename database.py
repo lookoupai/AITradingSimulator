@@ -733,6 +733,9 @@ class Database:
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_prediction_items_run ON prediction_items(run_id, event_key)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_predictions_predictor ON predictions(predictor_id, issue_no)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_predictions_status ON predictions(status, issue_no)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_predictions_latest_numeric ON predictions(predictor_id, CAST(issue_no AS INTEGER) DESC)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_predictions_history_lookup ON predictions(lottery_type, status, predictor_id, created_at)')
+        self._init_pc28_history_revisions(cursor)
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_pc28_prediction_daily_summary_predictor ON pc28_prediction_daily_summary(predictor_id, summary_date)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_jingcai_prediction_daily_summary_predictor ON jingcai_prediction_daily_summary(predictor_id, summary_date)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_user_consensus_rules_user ON user_consensus_rules(user_id, lottery_type)')
@@ -3167,6 +3170,33 @@ class Database:
         row = cursor.fetchone()
         conn.close()
         return int(row['total'] or 0) if row else 0
+
+    @staticmethod
+    def _init_pc28_history_revisions(cursor):
+        # Revisions live in SQLite so every writer (including retention and SQL
+        # corrections) invalidates caches in every application process atomically.
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS pc28_history_revisions (
+                predictor_id INTEGER PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 0
+            )
+        ''')
+        for operation, references in (
+            ('INSERT', ('NEW',)), ('DELETE', ('OLD',)), ('UPDATE', ('OLD', 'NEW'))
+        ):
+            statements = []
+            for reference in references:
+                statements.append(f'''
+                    INSERT INTO pc28_history_revisions (predictor_id, revision)
+                    SELECT {reference}.predictor_id, 1
+                    WHERE {reference}.lottery_type = 'pc28' AND {reference}.status = 'settled'
+                    ON CONFLICT(predictor_id) DO UPDATE SET revision = revision + 1;
+                ''')
+            cursor.execute(f'''
+                CREATE TRIGGER IF NOT EXISTS pc28_history_revision_{operation.lower()}
+                AFTER {operation} ON predictions
+                BEGIN {''.join(statements)} END
+            ''')
 
     def upsert_prediction(self, payload: dict):
         conn = self.get_connection()

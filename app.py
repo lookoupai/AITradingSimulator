@@ -191,7 +191,10 @@ def after_request(response):
     if request.endpoint == 'static':
         response.headers['Cache-Control'] = 'public, max-age=300'
     elif request.path.startswith('/api/'):
-        response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        response.headers['Cache-Control'] = (
+            'private, no-cache, max-age=0' if response.headers.get('ETag')
+            else 'no-cache, no-store, must-revalidate'
+        )
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
     elif response.content_type.startswith('text/html'):
@@ -5986,6 +5989,26 @@ def revoke_predictor_export_token(predictor_id: int, token_id: int):
     return jsonify({'message': 'Token 已撤销'})
 
 
+def _signal_export_response(payload: dict):
+    # Hash semantic content after permissions and signal freshness have been
+    # checked. Consensus publication timestamps are generated on every request,
+    # so they do not represent a new signal. Use a weak validator accordingly.
+    semantic = dict(payload)
+    semantic.pop('generated_at', None)
+    if payload.get('export_type') in {'consensus_execution', 'best_consensus_pair_execution'}:
+        semantic['items'] = [
+            {key: value for key, value in item.items() if key != 'published_at'}
+            for item in payload.get('items') or []
+        ]
+    etag = hashlib.sha256(json.dumps(
+        semantic, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    ).encode('utf-8')).hexdigest()
+    response = app.response_class(status=304) if request.if_none_match.contains_weak(etag) else jsonify(payload)
+    response.set_etag(etag, weak=True)
+    response.vary.update(('Authorization', 'X-Export-Token', 'Cookie'))
+    return response
+
+
 @app.route('/api/export/predictors/<int:predictor_id>/signals', methods=['GET'])
 def export_predictor_signals(predictor_id: int):
     predictor = db.get_predictor(predictor_id, include_secret=False)
@@ -6010,7 +6033,7 @@ def export_predictor_signals(predictor_id: int):
 
     latest_prediction = db.get_latest_prediction(predictor_id)
     if not latest_prediction:
-        return jsonify({
+        return _signal_export_response({
             'predictor_id': predictor_id,
             'lottery_type': lottery_type,
             'view': view,
@@ -6031,7 +6054,7 @@ def export_predictor_signals(predictor_id: int):
         )
         if item and view == 'analysis' and not access.get('include_raw'):
             item = {**item, 'raw': {'prompt_snapshot': '', 'raw_response': ''}}
-    return jsonify({
+    return _signal_export_response({
         'predictor_id': predictor_id,
         'lottery_type': lottery_type,
         'view': view,
@@ -6562,7 +6585,7 @@ def export_pc28_consensus_signals():
     except Exception as exc:
         runtime_logger.exception('PC28 共识执行导出失败: %s', exc)
         return jsonify({'error': f'共识导出失败: {exc}'}), 500
-    return jsonify(payload)
+    return _signal_export_response(payload)
 
 
 @app.route('/api/export/consensus/pc28/best-pair-signals', methods=['GET'])
@@ -6604,7 +6627,7 @@ def export_pc28_best_pair_signals():
     except Exception as exc:
         runtime_logger.exception('PC28 最优共识方案对导出失败: %s', exc)
         return jsonify({'error': f'最优共识方案对导出失败: {exc}'}), 500
-    return jsonify(payload)
+    return _signal_export_response(payload)
 
 
 # ============= 个性化共识规则 API =============

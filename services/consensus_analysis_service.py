@@ -21,6 +21,7 @@ from typing import Any, Iterable
 
 from lotteries.registry import get_lottery_definition, normalize_lottery_type
 from utils import jingcai_football as football_utils
+from services.pc28_history_cache import history_cache_for
 
 
 # 未指定时间或期号窗口时的保护上限。
@@ -441,7 +442,9 @@ def _fetch_pc28_predictions_as_items(
     only_settled: bool = True,
     only_pending: bool = False,
     time_window_days: int | None = None,
-    recent_issues_limit: int | None = None
+    recent_issues_limit: int | None = None,
+    connection=None,
+    as_of: datetime | None = None,
 ) -> list[dict]:
     """
     PC28 数据适配层：把 predictions 表的行"伪装"成跟竞彩 prediction_items 同形的字典，
@@ -490,7 +493,7 @@ def _fetch_pc28_predictions_as_items(
             window_days = max(1, int(time_window_days))
         except (TypeError, ValueError):
             window_days = 7
-        cutoff = (datetime.utcnow() - timedelta(days=window_days)).strftime('%Y-%m-%d %H:%M:%S')
+        cutoff = ((as_of or datetime.utcnow()) - timedelta(days=window_days)).strftime('%Y-%m-%d %H:%M:%S')
         time_clause = " AND created_at >= ?"
         time_params.append(cutoff)
 
@@ -535,13 +538,14 @@ def _fetch_pc28_predictions_as_items(
         """
         params = [*predictor_ids, *time_params]
 
-    conn = db.get_connection()
+    conn = connection if connection is not None else db.get_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(sql, params)
         rows = cursor.fetchall()
     finally:
-        conn.close()
+        if connection is None:
+            conn.close()
 
     items: list[dict] = []
     for row in rows:
@@ -1700,6 +1704,95 @@ def build_export_envelope(analysis: dict, *, scope: str) -> dict:
     }
 
 
+def _pc28_execution_history(db, predictor_ids, field, time_window_days, *, pairs):
+    """Cache only settled statistics; pending votes are always read fresh.
+
+    The revision and rows share a read transaction. A concurrent settlement can
+    never publish its rows under an older/newer revision by accident.
+    """
+    conn = db.get_connection()
+    try:
+        conn.execute('BEGIN')
+        ids = tuple(sorted(predictor_ids))
+        placeholders = ','.join('?' for _ in ids)
+        revisions = tuple(tuple(row) for row in conn.execute(
+            f'SELECT predictor_id, revision FROM pc28_history_revisions '
+            f'WHERE predictor_id IN ({placeholders}) ORDER BY predictor_id', ids
+        ))
+        key = (ids, field, time_window_days, pairs, revisions)
+
+        def build():
+            as_of = datetime.utcnow()
+            items = _fetch_pc28_predictions_as_items(
+                db, predictor_ids=list(ids), consensus_fields=(field,),
+                only_settled=True, time_window_days=time_window_days,
+                connection=conn, as_of=as_of,
+            )
+            fields = [{'key': field}]
+            matches = _group_by_match(items)
+            result = {
+                'consensus_by_count': {} if pairs else _build_consensus_by_count(matches, fields),
+                'pair_combinations': _build_pair_combinations(matches, list(ids), fields) if pairs else {},
+            }
+            ttl = 300.0
+            if time_window_days is not None and items:
+                # SQL uses a cutoff rounded down to the second and >=, so a row
+                # leaves the window one second after created_at + window.
+                oldest = min(str(item['created_at']) for item in items)
+                try:
+                    expires = datetime.fromisoformat(oldest) + timedelta(days=max(1, int(time_window_days)), seconds=1)
+                    ttl = min(ttl, max(0.0, (expires - as_of).total_seconds()))
+                except (ValueError, TypeError):
+                    ttl = 0.0
+            return result, ttl
+
+        return history_cache_for(db).get_or_build(key, build)
+    finally:
+        conn.close()
+
+
+def _build_pc28_execution_analysis(
+    db, *, predictor_ids, field, time_window_days, require_full_pool, pairs=False,
+):
+    """Execution exports need current votes and one historical metric only."""
+    pool = _select_predictor_pool(db, user_id=None, lottery_type='pc28', predictor_ids=predictor_ids)
+    ids = sorted(int(item['id']) for item in pool)
+    fields = [{'key': field, 'label': field}]
+    analysis = {'predictors': pool, 'today_recommendations': [], 'pair_combinations': {}}
+    if not ids:
+        return analysis
+    pending = _fetch_pc28_predictions_as_items(
+        db, predictor_ids=ids, consensus_fields=('big_small', 'odd_even', 'combo') if pairs else (field,),
+        only_settled=False, only_pending=True,
+    )
+    analysis['pending_voters_by_issue'] = _build_pending_voters_by_issue(pending, fields)
+    if _resolve_require_full_pool(require_full_pool, predictor_ids):
+        gate = _evaluate_full_pool_gate(analysis, field_key=field, pool_ids=ids)
+        if not gate['passed']:
+            return analysis
+    if pairs:
+        # The original best-pair export chooses the latest recommendation across
+        # all fields first. If that issue lacks the requested field, it must not
+        # silently fall back to a signal from an older issue.
+        voting_issues = {
+            item['issue_no'] for item in pending
+            if any(value not in (None, '', 'null') for value in item['prediction'].values())
+        }
+        if voting_issues:
+            latest = max(voting_issues, key=lambda issue: int(issue) if issue.isdigit() else -1)
+            pending = [item for item in pending if item['issue_no'] == latest]
+    if not any(item['prediction'].get(field) for item in pending):
+        return analysis
+    history = _pc28_execution_history(db, ids, field, time_window_days, pairs=pairs)
+    analysis['pair_combinations'] = history['pair_combinations']
+    analysis['today_recommendations'] = _build_today_recommendations(
+        pending_items=pending, consensus_by_count=history['consensus_by_count'],
+        pair_combinations={}, pair_segment_combinations={}, low_hit_signals={},
+        predictors_pool=pool, fields=fields, predictor_weights={},
+    )
+    return analysis
+
+
 def build_pc28_consensus_execution_export(
     db,
     *,
@@ -1730,12 +1823,12 @@ def build_pc28_consensus_execution_export(
         if historical_rate_floor < 0 or historical_rate_floor > 100:
             raise ValueError('min_historical_rate 必须在 0 到 100 之间')
     historical_sample_floor = max(0, int(min_historical_sample or 0))
-    analysis = build_consensus_analysis(
+    analysis = _build_pc28_execution_analysis(
         db,
-        user_id=None,
-        lottery_type='pc28',
+        field=normalized_field,
         time_window_days=time_window_days,
         predictor_ids=predictor_ids,
+        require_full_pool=require_full_pool,
     )
     pool = analysis.get('predictors') or []
     pool_ids = sorted(int(item['id']) for item in pool if item.get('id') is not None)
@@ -1903,12 +1996,13 @@ def build_pc28_best_pair_execution_export(
     historical_sample_floor = max(1, int(min_historical_sample or 0))
     window_days = max(1, int(time_window_days or 30))
 
-    analysis = build_consensus_analysis(
+    analysis = _build_pc28_execution_analysis(
         db,
-        user_id=None,
-        lottery_type='pc28',
+        field=normalized_field,
         time_window_days=window_days,
         predictor_ids=predictor_ids,
+        require_full_pool=require_full_pool,
+        pairs=True,
     )
     pool = analysis.get('predictors') or []
     pool_ids = sorted(int(item['id']) for item in pool if item.get('id') is not None)

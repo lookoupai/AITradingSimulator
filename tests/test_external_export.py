@@ -102,6 +102,18 @@ class ExternalExecutionExportTests(ExternalExportHelper, unittest.TestCase):
         response = client.get(f"/api/export/predictors/{predictor['id']}/signals?view=execution")
         self.assertEqual(response.get_json()['items'], [])
 
+    def test_conditional_export_rechecks_source_validity(self):
+        predictor = self._make_predictor()
+        client, _ = self.harness.make_client(username='conditional-owner')
+        url = f"/api/export/predictors/{predictor['id']}/signals?view=execution"
+        first = client.get(url)
+        self.assertTrue(first.get_json()['items'])
+        self.assertEqual(client.get(url, headers={'If-None-Match': first.headers['ETag']}).status_code, 304)
+        self.harness.db.update_external_source(self.source['id'], {'enabled': False})
+        changed = client.get(url, headers={'If-None-Match': first.headers['ETag']})
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(changed.get_json()['items'], [])
+
     def test_execution_items_empty_for_stale_issue(self):
         predictor = self._make_predictor()
         # 本地开奖推进到 target+1 → 下一期变成 target+2，目标期号已过期
