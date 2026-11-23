@@ -127,7 +127,8 @@ class AIPredictor:
                         raw_response=raw_response,
                         prompt_snapshot=prompt,
                         expected_issue_no=context.get('next_issue_no'),
-                        requested_targets=predictor_config.get('prediction_targets')
+                        requested_targets=predictor_config.get('prediction_targets'),
+                        request_time_budget_seconds=iteration_request_budget_seconds
                     )
                     if repaired is not None:
                         return repaired['prediction'], repaired['raw_response'], prompt
@@ -254,11 +255,15 @@ class AIPredictor:
         }
 
     def _prediction_max_output_tokens(self) -> int:
+        if self._is_explicit_non_thinking_mode():
+            return 600
         if self._is_slow_reasoning_model():
             return 3200
         return 1800
 
     def _prediction_repair_max_output_tokens(self) -> int:
+        if self._is_explicit_non_thinking_mode():
+            return 400
         return 800
 
     def _build_prompt(self, context: dict, predictor_config: dict) -> str:
@@ -766,6 +771,10 @@ class AIPredictor:
                     token_limit_kwargs=token_limit_kwargs,
                     disabled_parameters=disabled_parameters
                 )
+                self._validate_non_thinking_request_options(
+                    request_kwargs,
+                    require_token_limit=max_output_tokens > 0
+                )
                 request_key = json.dumps(request_kwargs, ensure_ascii=False, sort_keys=True)
                 if request_key in attempted_request_keys:
                     continue
@@ -809,6 +818,32 @@ class AIPredictor:
         if last_error is not None:
             raise last_error
         raise RuntimeError('未生成可用的 token 限制参数')
+
+    def _validate_non_thinking_request_options(
+        self,
+        request_kwargs: dict,
+        require_token_limit: bool
+    ) -> None:
+        if not self._is_explicit_non_thinking_mode():
+            return
+
+        extra_body = request_kwargs.get('extra_body')
+        extra_body = extra_body if isinstance(extra_body, dict) else {}
+        thinking = request_kwargs.get('thinking') or extra_body.get('thinking')
+        thinking_disabled = isinstance(thinking, dict) and thinking.get('type') == 'disabled'
+        reasoning_effort_disabled = str(request_kwargs.get('reasoning_effort') or '').lower() == 'none'
+        if not thinking_disabled and not reasoning_effort_disabled:
+            raise ValueError(
+                '当前 AI 网关不支持关闭思考参数；已停止请求，避免静默退回推理模式。'
+            )
+
+        if require_token_limit and not any(
+            request_kwargs.get(parameter) is not None
+            for parameter in ('max_tokens', 'max_completion_tokens', 'max_output_tokens')
+        ):
+            raise ValueError(
+                '当前 AI 网关不支持输出长度限制；已停止请求，避免生成过长内容。'
+            )
 
     def _build_gateway_capability_cache_key(self, base_url: str, resolved_api_mode: str) -> tuple[str, str, str]:
         return (
@@ -1050,7 +1085,7 @@ class AIPredictor:
         if not message:
             return None
 
-        if not any(keyword in message for keyword in [
+        has_unsupported_parameter_error = any(keyword in message for keyword in [
             'unsupported parameter',
             'unknown parameter',
             'unknown field',
@@ -1065,7 +1100,16 @@ class AIPredictor:
             'extra inputs are not permitted',
             'not allowed',
             'not permitted'
-        ]):
+        ])
+        has_invalid_reasoning_effort_value = (
+            'reasoning_effort' in message
+            and any(keyword in message for keyword in [
+                'invalid value',
+                'supported values',
+                'must be one of'
+            ])
+        )
+        if not has_unsupported_parameter_error and not has_invalid_reasoning_effort_value:
             return None
 
         supported_candidates = [
@@ -1783,7 +1827,8 @@ class AIPredictor:
         raw_response: str,
         prompt_snapshot: str,
         expected_issue_no: Optional[str],
-        requested_targets
+        requested_targets,
+        request_time_budget_seconds: Optional[float] = None
     ) -> Optional[dict]:
         text = self._prepare_response_text(raw_response)
         if not text or self._looks_like_schema_description(text):
@@ -1805,7 +1850,8 @@ class AIPredictor:
                     '禁止输出推理过程、字段说明、Markdown、代码块或额外解释。'
                 ),
                 max_output_tokens=self._prediction_repair_max_output_tokens(),
-                json_output=True
+                json_output=True,
+                request_time_budget_seconds=request_time_budget_seconds
             )
             repaired_raw_response = repaired.get('raw_response', '')
             prediction = self._parse_response(
@@ -1813,7 +1859,9 @@ class AIPredictor:
                 expected_issue_no=expected_issue_no,
                 requested_targets=requested_targets
             )
-        except Exception:
+        except Exception as exc:
+            if self._normalize_ai_exception(exc).category == 'deadline':
+                raise
             return None
 
         if not self._has_effective_prediction(prediction, requested_targets):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from requests import RequestException
 from requests import Response
@@ -451,6 +451,63 @@ class AIPredictorEncodingTests(unittest.TestCase):
             'thinking'
         )
 
+    def test_extract_unsupported_parameter_name_accepts_invalid_reasoning_effort_value(self):
+        self.assertEqual(
+            self.predictor._extract_unsupported_parameter_name(
+                "Invalid value for 'reasoning_effort'. Supported values: low, medium, high."
+            ),
+            'reasoning_effort'
+        )
+
+    def test_non_thinking_mode_retries_without_unsupported_reasoning_effort_value(self):
+        predictor = AIPredictor(
+            api_key='test-key',
+            api_url='https://example.com/v1',
+            model_name='IFM/K2-Horizon-375B-A23B',
+            api_mode='chat_completions_no_thinking'
+        )
+        payload = predictor._build_compatible_payload(
+            resolved_api_mode='chat_completions',
+            prompt='PROMPT',
+            system_prompt='SYSTEM',
+            max_output_tokens=None,
+            json_output=True
+        )
+        attempts = []
+
+        def caller(request_kwargs):
+            attempts.append(request_kwargs)
+            if 'reasoning_effort' in request_kwargs:
+                return self._build_response(
+                    json.dumps({
+                        'error': {
+                            'message': (
+                                "Invalid value for 'reasoning_effort'. "
+                                'Supported values: low, medium, high.'
+                            )
+                        }
+                    }),
+                    'application/json',
+                    status_code=400
+                )
+            return self._build_response('{"status":"ok"}', 'application/json')
+
+        response, _ = predictor._call_with_token_limit_fallback(
+            capability_cache_key=('https://example.com/v1', 'IFM/K2-Horizon-375B-A23B', 'chat_completions'),
+            base_request_kwargs=payload,
+            resolved_api_mode='chat_completions',
+            max_output_tokens=0,
+            prefer_legacy_chat_token_param=True,
+            caller=caller
+        )
+
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0]['reasoning_effort'], 'none')
+        self.assertEqual(attempts[0]['thinking'], {'type': 'disabled'})
+        self.assertNotIn('reasoning_effort', attempts[1])
+        self.assertEqual(attempts[1]['thinking'], {'type': 'disabled'})
+        self.assertEqual(response.status_code, 200)
+
     def test_extract_unsupported_parameter_name_accepts_json_schema_requirement(self):
         self.assertEqual(
             self.predictor._extract_unsupported_parameter_name(
@@ -537,6 +594,90 @@ class AIPredictorEncodingTests(unittest.TestCase):
 
         self.assertEqual(minimax_predictor._prediction_max_output_tokens(), 3200)
         self.assertEqual(minimax_predictor._build_provider_extra_body('chat_completions'), {})
+
+    def test_non_thinking_prediction_uses_small_output_budget_even_for_reasoning_model(self):
+        predictor = AIPredictor(
+            api_key='test-key',
+            api_url='https://api.ifm.ai/v1',
+            model_name='IFM/K2-Horizon-375B-A23B',
+            api_mode='chat_completions_no_thinking'
+        )
+
+        self.assertEqual(predictor._prediction_max_output_tokens(), 600)
+        self.assertEqual(predictor._prediction_repair_max_output_tokens(), 400)
+
+    def test_non_thinking_mode_refuses_gateway_without_thinking_switch(self):
+        predictor = AIPredictor(
+            api_key='test-key',
+            api_url='https://example.com/v1',
+            model_name='test-reasoning-model',
+            api_mode='chat_completions_no_thinking'
+        )
+        cache_key = ('https://example.com/v1', 'test-reasoning-model', 'chat_completions')
+        AIPredictor._gateway_capability_cache[cache_key] = {
+            'disabled_parameters': ['reasoning_effort', 'thinking'],
+            'expires_at': 9999999999
+        }
+        caller = Mock()
+        payload = predictor._build_compatible_payload(
+            resolved_api_mode='chat_completions',
+            prompt='PROMPT',
+            system_prompt='SYSTEM',
+            max_output_tokens=None,
+            json_output=True
+        )
+
+        with self.assertRaisesRegex(ValueError, '不支持关闭思考'):
+            predictor._call_with_token_limit_fallback(
+                capability_cache_key=cache_key,
+                base_request_kwargs=payload,
+                resolved_api_mode='chat_completions',
+                max_output_tokens=600,
+                prefer_legacy_chat_token_param=True,
+                caller=caller
+            )
+
+        caller.assert_not_called()
+
+    def test_non_thinking_mode_refuses_uncapped_output_fallback(self):
+        predictor = AIPredictor(
+            api_key='test-key',
+            api_url='https://example.com/v1',
+            model_name='test-reasoning-model',
+            api_mode='chat_completions_no_thinking'
+        )
+        attempts = []
+
+        def caller(request_kwargs):
+            attempts.append(request_kwargs)
+            token_parameter = next(
+                key for key in ('max_tokens', 'max_completion_tokens')
+                if key in request_kwargs
+            )
+            return self._build_response(
+                json.dumps({'error': {'message': f'Unsupported parameter: {token_parameter}'}}),
+                'application/json',
+                status_code=400
+            )
+
+        with self.assertRaisesRegex(ValueError, '不支持输出长度限制'):
+            predictor._call_with_token_limit_fallback(
+                capability_cache_key=('https://example.com/v1', 'test-reasoning-model', 'chat_completions'),
+                base_request_kwargs=predictor._build_compatible_payload(
+                    resolved_api_mode='chat_completions',
+                    prompt='PROMPT',
+                    system_prompt='SYSTEM',
+                    max_output_tokens=None,
+                    json_output=True
+                ),
+                resolved_api_mode='chat_completions',
+                max_output_tokens=600,
+                prefer_legacy_chat_token_param=True,
+                caller=caller
+            )
+
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all('thinking' in attempt for attempt in attempts))
 
     def test_glm_reasoning_model_keeps_normal_api_request_and_gets_higher_budget(self):
         glm_predictor = AIPredictor(
@@ -965,7 +1106,7 @@ class AIPredictorEncodingTests(unittest.TestCase):
             ]
         ) as call_llm:
             prediction, raw_response, prompt = self.predictor.predict_next_issue(
-                context={'next_issue_no': '3419006'},
+                context={'next_issue_no': '3419006', 'countdown': '00:00:40'},
                 predictor_config=predictor_config
             )
 
@@ -978,6 +1119,9 @@ class AIPredictorEncodingTests(unittest.TestCase):
         self.assertIn('[original]', raw_response)
         self.assertIn('[repair_json]', raw_response)
         self.assertEqual(call_llm.call_count, 2)
+        repair_budget = call_llm.call_args_list[1].kwargs['request_time_budget_seconds']
+        self.assertGreater(repair_budget, 0)
+        self.assertLessEqual(repair_budget, 20)
 
     def test_predict_next_issue_treats_schema_text_as_parse_failure(self):
         predictor_config = {
