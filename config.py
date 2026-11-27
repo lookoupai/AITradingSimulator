@@ -32,6 +32,10 @@ PC28_RECENT_SOURCE_ORDER = tuple(
     for item in os.getenv('PC28_RECENT_SOURCE_ORDER', 'official,jnd,feiji').split(',')
     if item.strip()
 )
+# 默认保留当前月及前两个月；设为 0 时才使用下方的按天保留配置。
+PC28_PREDICTION_RETENTION_MONTHS = int(os.getenv('PC28_PREDICTION_RETENTION_MONTHS', 3))
+if not 0 <= PC28_PREDICTION_RETENTION_MONTHS <= 120:
+    raise ValueError('PC28_PREDICTION_RETENTION_MONTHS 必须为 0 至 120 的整数')
 PC28_PREDICTION_RETENTION_DAYS = max(1, int(os.getenv('PC28_PREDICTION_RETENTION_DAYS', 60)))
 PC28_DRAW_RETENTION_DAYS = max(1, int(os.getenv('PC28_DRAW_RETENTION_DAYS', 60)))
 PC28_ARCHIVE_MAINTENANCE_INTERVAL = max(300, int(os.getenv('PC28_ARCHIVE_MAINTENANCE_INTERVAL', 21600)))

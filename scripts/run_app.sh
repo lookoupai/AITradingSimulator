@@ -91,7 +91,23 @@ cmd_status() {
     echo "状态：运行中（$(echo "$running" | wc -l) 个实例：$(echo "$running" | tr '\n' ' ')）"
     ps -o pid,etime,cmd -p $(echo "$running" | tr '\n' ',' | sed 's/,$//') 2>/dev/null | tail -n +2
   fi
-  (cd "$APP_DIR" && "$VENV_PY" -c "import config; print('开奖保留: %s 天 / 预测保留: %s 天' % (config.PC28_DRAW_RETENTION_DAYS, config.PC28_PREDICTION_RETENTION_DAYS))" 2>/dev/null) || true
+  (cd "$APP_DIR" && "$VENV_PY" - <<'PY'
+import config
+from utils.retention import pc28_retention_policy
+
+policy = pc28_retention_policy(
+    config.PC28_PREDICTION_RETENTION_DAYS, config.PC28_DRAW_RETENTION_DAYS,
+    prediction_retention_months=config.PC28_PREDICTION_RETENTION_MONTHS,
+)
+if policy['prediction_retention_months']:
+    prediction_label = '%s 个自然月（含本月）' % policy['prediction_retention_months']
+else:
+    prediction_label = '%s 天' % policy['prediction_retention_days']
+print('开奖保留: %s 天 / 预测保留: %s / 预测保留起始日（北京）: %s' % (
+    policy['draw_retention_days'], prediction_label, policy['prediction_cutoff_date'],
+))
+PY
+  ) || true
   [ -f "$LOG" ] && echo "最近日志：" && tail -3 "$LOG" | cut -c1-160
 }
 

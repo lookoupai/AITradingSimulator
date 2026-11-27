@@ -18,6 +18,7 @@ from lotteries.registry import (
     normalize_profit_rule
 )
 from utils.pc28 import derive_double_group, derive_kill_group
+from utils.retention import pc28_retention_policy
 from utils.predictor_engine import (
     get_algorithm_label,
     get_default_machine_algorithm,
@@ -1842,17 +1843,21 @@ class Database:
         finally:
             conn.close()
 
-    def run_pc28_data_retention_maintenance(self, prediction_retention_days: int, draw_retention_days: int) -> dict:
-        prediction_retention_days = max(1, int(prediction_retention_days or 1))
-        draw_retention_days = max(1, int(draw_retention_days or 1))
-        prediction_cutoff_date = self._get_beijing_cutoff_date(prediction_retention_days)
-        draw_cutoff_date = self._get_beijing_cutoff_date(draw_retention_days)
+    def run_pc28_data_retention_maintenance(
+        self, prediction_retention_days: int, draw_retention_days: int,
+        *, prediction_retention_months: int = 0, now: datetime | None = None,
+    ) -> dict:
+        policy = pc28_retention_policy(
+            prediction_retention_days, draw_retention_days,
+            prediction_retention_months=prediction_retention_months, now=now,
+        )
+        prediction_cutoff_date = policy['prediction_cutoff_date']
+        draw_cutoff_date = policy['draw_cutoff_date']
 
         conn = self.get_connection()
         cursor = conn.cursor()
         result = {
-            'prediction_cutoff_date': prediction_cutoff_date,
-            'draw_cutoff_date': draw_cutoff_date,
+            **policy,
             'archived_prediction_rows': 0,
             'archived_prediction_days': 0,
             'deleted_prediction_rows': 0,
@@ -1862,7 +1867,9 @@ class Database:
         }
 
         try:
-            prediction_result = self._archive_pc28_predictions_before_date(cursor, prediction_cutoff_date)
+            prediction_result = self._archive_pc28_predictions_before_date(
+                cursor, prediction_cutoff_date, preserve_target_month=bool(prediction_retention_months),
+            )
             draw_result = self._archive_pc28_draws_before_date(cursor, draw_cutoff_date)
             conn.commit()
             result.update(prediction_result)
@@ -2091,9 +2098,28 @@ class Database:
         finally:
             conn.close()
 
-    def _archive_pc28_predictions_before_date(self, cursor, cutoff_date: str) -> dict:
+    def _archive_pc28_predictions_before_date(
+        self, cursor, cutoff_date: str, *, preserve_target_month: bool = False,
+    ) -> dict:
+        predicate = """
+            lottery_type = 'pc28'
+            AND status IN ('settled', 'failed', 'expired')
+            AND date(datetime(created_at, '+8 hours')) < ?
+        """
+        params = [cutoff_date]
+        if preserve_target_month:
+            # 上月底生成的本月首期预测属于保留范围。与清理开奖采用同一日期口径。
+            predicate += """
+                AND NOT EXISTS (
+                    SELECT 1 FROM lottery_draws d
+                    WHERE d.lottery_type = 'pc28'
+                      AND d.issue_no = predictions.issue_no
+                      AND COALESCE(NULLIF(d.draw_date, ''), date(datetime(d.created_at, '+8 hours'))) >= ?
+                )
+            """
+            params.append(cutoff_date)
         cursor.execute(
-            '''
+            f'''
             SELECT
                 predictor_id,
                 issue_no,
@@ -2107,12 +2133,10 @@ class Database:
                 prediction_combo,
                 actual_combo
             FROM predictions
-            WHERE lottery_type = 'pc28'
-              AND status IN ('settled', 'failed', 'expired')
-              AND date(datetime(created_at, '+8 hours')) < ?
+            WHERE {predicate}
             ORDER BY predictor_id ASC, summary_date DESC, CAST(issue_no AS INTEGER) DESC
             ''',
-            (cutoff_date,)
+            params
         )
         rows = cursor.fetchall()
         if not rows:
@@ -2171,13 +2195,11 @@ class Database:
             self._upsert_pc28_prediction_daily_summary(cursor, summary)
 
         cursor.execute(
-            '''
+            f'''
             DELETE FROM predictions
-            WHERE lottery_type = 'pc28'
-              AND status IN ('settled', 'failed', 'expired')
-              AND date(datetime(created_at, '+8 hours')) < ?
+            WHERE {predicate}
             ''',
-            (cutoff_date,)
+            params
         )
 
         return {
@@ -2267,11 +2289,18 @@ class Database:
         existing = cursor.fetchone()
         existing_metrics = self._decode_metric_segments(existing['metric_segments_json']) if existing else {}
         merged_metrics = dict(existing_metrics)
+        # 月初保护的首期可能在下个月才归档，仍须按期号从新到旧拼接连中连错序列。
+        incoming_latest = self._parse_issue_no(summary.get('latest_settled_issue_no'))
+        existing_latest = self._parse_issue_no(existing['latest_settled_issue_no']) if existing else None
+        incoming_is_newer = incoming_latest is not None and (
+            existing_latest is None or incoming_latest > existing_latest
+        )
 
         for metric_key, sequence_summary in (summary.get('metrics') or {}).items():
+            existing_sequence = merged_metrics.get(metric_key)
             merged_metrics[metric_key] = self._merge_sequence_summaries(
-                merged_metrics.get(metric_key),
-                sequence_summary
+                sequence_summary if incoming_is_newer else existing_sequence,
+                existing_sequence if incoming_is_newer else sequence_summary,
             )
 
         latest_issue_no = summary.get('latest_issue_no')

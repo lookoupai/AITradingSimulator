@@ -50,7 +50,12 @@ bash scripts/run_app.sh foreground   # 前台运行（调试用）
 
 - `PC28_DRAW_RETENTION_DAYS`：开奖**每期明细**保留天数（生产为 365；
   超期只归档"每日条数汇总"，每期奇偶/和值将不可恢复，请按需调大）
-- `PC28_PREDICTION_RETENTION_DAYS`：预测明细保留天数
+- `PC28_PREDICTION_RETENTION_MONTHS`：预测明细按北京时间保留的自然月数，默认 `3`，
+  即当前月＋前两个月。11 月保留 9 月 1 日起的明细，12 月切换为 10 月 1 日起。
+  上月底生成、对应期开奖在保留月份内的预测也保留；待结算预测继续受保护。
+- `PC28_PREDICTION_RETENTION_DAYS`：仅当月数设为 `0` 时启用的旧按天数模式，默认 `60`。
+  修改保留期不会恢复已经清理的逐期预测。具体边界和验收见
+  [自然月保留说明](docs/calendar_month_retention.md)。
 
 ### 本地运行（手动 venv）
 
@@ -133,8 +138,9 @@ PC28_SYNC_HISTORY=120
 PC28_JND_RECENT_URL=https://jnd-28.vip/api/recent
 PC28_FEIJI_RECENT_URL=https://feiji28.com/api/keno/latest
 PC28_RECENT_SOURCE_ORDER=official,jnd,feiji
+PC28_PREDICTION_RETENTION_MONTHS=3
 PC28_PREDICTION_RETENTION_DAYS=60
-PC28_DRAW_RETENTION_DAYS=60
+PC28_DRAW_RETENTION_DAYS=365
 PC28_ARCHIVE_MAINTENANCE_INTERVAL=21600
 PC28_ARCHIVE_VACUUM_INTERVAL=86400
 JINGCAI_REQUEST_TIMEOUT=15

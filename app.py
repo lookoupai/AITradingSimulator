@@ -60,6 +60,7 @@ from services.pc28_roll_simulator import ROLL_DEFAULTS, ROLL_MODE
 from services.prediction_engine import PredictionEngine
 from services.prediction_guard import AIPredictionError, PredictionGuardService
 from utils import jingcai_football as football_utils
+from utils.retention import pc28_retention_policy
 from utils.prompt_assistant import analyze_prompt, build_external_prompt_template, build_optimizer_prompt, get_prompt_placeholder_catalog
 from utils.auth import (
     admin_required,
@@ -514,23 +515,26 @@ def pc28_prediction_loop():
                 if now_monotonic - last_retention_maintenance_at >= maintenance_interval:
                     maintenance_result = db.run_pc28_data_retention_maintenance(
                         config.PC28_PREDICTION_RETENTION_DAYS,
-                        config.PC28_DRAW_RETENTION_DAYS
+                        config.PC28_DRAW_RETENTION_DAYS,
+                        prediction_retention_months=config.PC28_PREDICTION_RETENTION_MONTHS,
                     )
                     last_retention_maintenance_at = now_monotonic
 
                     deleted_prediction_rows = int(maintenance_result.get('deleted_prediction_rows') or 0)
                     deleted_draw_rows = int(maintenance_result.get('deleted_draw_rows') or 0)
+                    _log_runtime_event(
+                        'info',
+                        'pc28_retention_maintenance',
+                        scheduler_name=scheduler_name,
+                        owner_id=_scheduler_owner_id,
+                        deleted_prediction_rows=deleted_prediction_rows,
+                        deleted_draw_rows=deleted_draw_rows,
+                        prediction_retention_mode=maintenance_result.get('prediction_retention_mode'),
+                        prediction_retention_months=maintenance_result.get('prediction_retention_months'),
+                        prediction_cutoff_date=maintenance_result.get('prediction_cutoff_date'),
+                        draw_cutoff_date=maintenance_result.get('draw_cutoff_date'),
+                    )
                     if deleted_prediction_rows or deleted_draw_rows:
-                        _log_runtime_event(
-                            'info',
-                            'pc28_retention_maintenance',
-                            scheduler_name=scheduler_name,
-                            owner_id=_scheduler_owner_id,
-                            deleted_prediction_rows=deleted_prediction_rows,
-                            deleted_draw_rows=deleted_draw_rows,
-                            prediction_cutoff_date=maintenance_result.get('prediction_cutoff_date'),
-                            draw_cutoff_date=maintenance_result.get('draw_cutoff_date')
-                        )
                         vacuum_interval = max(3600, int(config.PC28_ARCHIVE_VACUUM_INTERVAL))
                         if now_monotonic - last_vacuum_at >= vacuum_interval:
                             db.vacuum()
@@ -1703,8 +1707,10 @@ def _build_admin_dashboard_data() -> dict:
         'name': AUTO_PREDICTION_SCHEDULER,
         'auto_prediction_enabled': config.AUTO_PREDICTION,
         'poll_interval_seconds': config.PREDICTION_POLL_INTERVAL,
-        'pc28_prediction_retention_days': config.PC28_PREDICTION_RETENTION_DAYS,
-        'pc28_draw_retention_days': config.PC28_DRAW_RETENTION_DAYS,
+        **{f'pc28_{key}': value for key, value in pc28_retention_policy(
+            config.PC28_PREDICTION_RETENTION_DAYS, config.PC28_DRAW_RETENTION_DAYS,
+            prediction_retention_months=config.PC28_PREDICTION_RETENTION_MONTHS,
+        ).items()},
         'pc28_archive_maintenance_interval_seconds': config.PC28_ARCHIVE_MAINTENANCE_INTERVAL,
         'pc28_archive_vacuum_interval_seconds': config.PC28_ARCHIVE_VACUUM_INTERVAL,
         'owner_id': scheduler.get('owner_id') if scheduler else None,
