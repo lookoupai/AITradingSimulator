@@ -238,15 +238,15 @@ PC28_PROFIT_RULES = {
         'label': 'OK游戏网盘：无回本，13/14 正常赔付',
         'metrics': {
             'big_small': {
-                'regular': _pc28_basic(1.98, **_NONE_REFUND),
+                'regular': _pc28_basic(1.998, **_NONE_REFUND),
                 'abc': {'kind': 'basic', 'odds': 1.98, 'refund_policy': 'none'}
             },
             'odd_even': {
-                'regular': _pc28_basic(1.98, **_NONE_REFUND),
+                'regular': _pc28_basic(1.998, **_NONE_REFUND),
                 'abc': {'kind': 'basic', 'odds': 1.98, 'refund_policy': 'none'}
             },
             'combo': {
-                'regular': _pc28_combo(3.6, 4.2, **_NONE_REFUND),
+                'regular': _pc28_combo(3.71, 4.32, **_NONE_REFUND),
                 'abc': {
                     'kind': 'combo_group',
                     'refund_policy': 'none',

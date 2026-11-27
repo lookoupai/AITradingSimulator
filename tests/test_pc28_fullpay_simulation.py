@@ -46,6 +46,20 @@ def _settle(rule_id: str, metric: str, *, hit: bool, result_number: int, number_
 
 
 class Pc28FullpaySimulationTests(unittest.TestCase):
+    def test_ok_netdisk_current_odds_and_13_14_normal_payout(self):
+        self.assertEqual(_profile('pc28_netdisk', 'big_small')['odds'], 1.998)
+        self.assertEqual(_profile('pc28_netdisk', 'odd_even')['odds'], 1.998)
+        combo = _profile('pc28_netdisk', 'combo')
+        self.assertEqual(combo['group_odds'], {'小单 / 大双': 3.71, '大单 / 小双': 4.32})
+        for metric, stake, expected_odds in [('big_small', 1000, 1.998), ('odd_even', 1000, 1.998), ('combo', 500, 3.71)]:
+            for total, triplet in [(13, '1,5,7'), (14, '1,5,8')]:
+                result = _settle('pc28_netdisk', metric, hit=True, result_number=total, number_text=triplet, stake=stake)
+                self.assertEqual(result, ('hit', None, expected_odds))
+                miss = _settle('pc28_netdisk', metric, hit=False, result_number=total, number_text=triplet, stake=stake)
+                self.assertEqual(miss[0], 'miss')
+        self.assertEqual(PC28_PROFIT_RULES['pc28_netdisk']['metrics']['big_small']['abc']['odds'], 1.98)
+        self.assertEqual(PC28_PROFIT_RULES['pc28_netdisk']['metrics']['combo']['abc']['group_odds']['小单 / 大双'], 4.8)
+
     def test_export_mapping_keeps_legacy_protocol_ids(self):
         self.assertEqual(to_export_profit_rule_id('pc28_fullpay_netdisk'), 'pc28_netdisk')
         self.assertEqual(to_export_profit_rule_id('pc28_fullpay_2_0'), 'pc28_netdisk')
