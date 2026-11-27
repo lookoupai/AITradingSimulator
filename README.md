@@ -50,7 +50,7 @@ bash scripts/run_app.sh foreground   # 前台运行（调试用）
 
 - `PC28_DRAW_RETENTION_DAYS`：开奖**每期明细**保留天数（生产为 365；
   超期只归档"每日条数汇总"，每期奇偶/和值将不可恢复，请按需调大）
-- `PC28_PREDICTION_RETENTION_DAYS`：逐期方向和预测明细保留天数（当前默认 365；超期归档只保留按日统计摘要，无法重建逐期方向，需由独立消费方在清理前归档）
+- `PC28_PREDICTION_RETENTION_DAYS`：预测明细保留天数
 
 ### 本地运行（手动 venv）
 
@@ -133,8 +133,8 @@ PC28_SYNC_HISTORY=120
 PC28_JND_RECENT_URL=https://jnd-28.vip/api/recent
 PC28_FEIJI_RECENT_URL=https://feiji28.com/api/keno/latest
 PC28_RECENT_SOURCE_ORDER=official,jnd,feiji
-PC28_PREDICTION_RETENTION_DAYS=365
-PC28_DRAW_RETENTION_DAYS=365
+PC28_PREDICTION_RETENTION_DAYS=60
+PC28_DRAW_RETENTION_DAYS=60
 PC28_ARCHIVE_MAINTENANCE_INTERVAL=21600
 PC28_ARCHIVE_VACUUM_INTERVAL=86400
 JINGCAI_REQUEST_TIMEOUT=15
