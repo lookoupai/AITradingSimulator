@@ -133,6 +133,9 @@ class PredictionEngine:
                 limit=max(config.PC28_SYNC_HISTORY, max_window + 5)
             )
             shared_context = self._build_context(history_window=max_window, draws=draws)
+            if self.pc28_service.trusted_execution_enabled and not shared_context.get('next_issue_no'):
+                return {'settled_count': len(settled), 'performance_notifications': performance_notifications,
+                        'predictions': [], 'skip_reason': 'pc28_trusted_draw_unavailable'}
 
             prediction_results = []
             # 本地算法先落库，避免共识信号等待前面的 AI 网络请求或超时。
@@ -193,8 +196,29 @@ class PredictionEngine:
         return results
 
     def _build_context(self, history_window: int, draws: Optional[list[dict]] = None) -> dict:
-        recent_draws = draws or self.db.get_recent_draws('pc28', limit=history_window)
-        keno_snapshot = self.pc28_service.fetch_keno_snapshot(recent_draws=recent_draws[:1])
+        recent_draws = draws or []
+        if not self.pc28_service.trusted_execution_enabled:
+            latest_draw = recent_draws[0] if recent_draws else None
+            keno_snapshot = self.pc28_service.fetch_keno_snapshot(recent_draws=recent_draws[:1])
+            next_issue = self.pc28_service._resolve_next_issue_no(
+                keno_snapshot.get('next_issue_no'),
+                next_issue_no(latest_draw['issue_no']) if latest_draw else None
+            )
+            return {
+                'latest_draw': latest_draw,
+                'next_issue_no': next_issue,
+                'countdown': keno_snapshot.get('countdown', '00:00:00'),
+                'recent_draws': recent_draws[:history_window],
+                'omission_preview': {}, 'today_preview': {}, 'preview': {},
+            }
+        anchor = self.db.get_pc28_trusted_draw()
+        # The feed that contains the verified head is used for model input; never
+        # fall back to the numerically largest historical draw.
+        trusted_issue = str((anchor or {}).get('issue_no') or '')
+        trusted_draw = next((draw for draw in recent_draws if str(draw['issue_no']) == trusted_issue), None)
+        if trusted_draw is None:
+            return {'next_issue_no': '', 'recent_draws': []}
+        keno_snapshot = self.pc28_service.fetch_keno_snapshot(recent_draws=[trusted_draw])
         omission_stats = self.pc28_service.fetch_omission_stats()
         today_stats = self.pc28_service.fetch_today_stats()
 
@@ -204,11 +228,10 @@ class PredictionEngine:
         except Exception:
             preview = {}
 
-        latest_draw = recent_draws[0] if recent_draws else None
-        next_issue = self.pc28_service._resolve_next_issue_no(
-            keno_snapshot.get('next_issue_no'),
-            next_issue_no(latest_draw['issue_no']) if latest_draw else None
-        )
+        latest_draw = trusted_draw
+        next_issue = self.pc28_service.get_execution_target(self.db)
+        if next_issue != next_issue_no(trusted_issue):
+            next_issue = ''
 
         return {
             'latest_draw': latest_draw,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -432,6 +433,19 @@ class Database:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(lottery_type, issue_no)
+            )
+            '''
+        )
+
+        cursor.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS pc28_trusted_draw (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                issue_no TEXT NOT NULL,
+                open_time TEXT NOT NULL,
+                result_number INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                verified_at TEXT NOT NULL
             )
             '''
         )
@@ -1682,10 +1696,71 @@ class Database:
     def upsert_draws(self, lottery_type: str, draws: list[dict]):
         if not draws:
             return
+        if (lottery_type == 'pc28'
+                and os.getenv('PC28_TRUSTED_SIMULATOR_EXECUTION', '').strip().lower()
+                in {'1', 'true', 'yes', 'on'}):
+            raise RuntimeError('trusted PC28 mode requires PC28Service.accept_recent_draws')
+        conn = self.get_connection()
+        try:
+            with conn:
+                self._write_draws(conn, lottery_type, draws)
+        finally:
+            conn.close()
+
+    def get_pc28_trusted_draw(self):
+        conn = self.get_connection()
+        try:
+            row = conn.execute('SELECT * FROM pc28_trusted_draw WHERE singleton=1').fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def store_pc28_verified_draws(self, draws, corroborating_draws, *, source, now):
+        from services.pc28_trusted_draw import Draw, accepted_draws
 
         conn = self.get_connection()
-        cursor = conn.cursor()
-        cursor.executemany(
+        try:
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                row = conn.execute('SELECT * FROM pc28_trusted_draw WHERE singleton=1').fetchone()
+                anchor = dict(row) if row else None
+                # Accepted results are immutable, including rows stored before this release.
+                existing = self._existing_pc28_draw_stamps(conn, [d for d in draws if Draw.parse(d)])
+                candidates = [
+                    draw for draw in draws
+                    if str(draw.get('issue_no')) not in existing
+                    or Draw.parse(existing[str(draw['issue_no'])]) == Draw.parse(draw)
+                ]
+                accepted, head = accepted_draws(anchor, candidates, corroborating_draws, now=now)
+                advances = head is not None and head != Draw.parse(anchor)
+                new_rows = [draw for draw in accepted if str(draw['issue_no']) not in existing]
+                self._write_draws(conn, 'pc28', new_rows)
+                if advances:
+                    conn.execute(
+                        "INSERT INTO pc28_trusted_draw VALUES (1,?,?,?,?,?) "
+                        "ON CONFLICT(singleton) DO UPDATE SET issue_no=excluded.issue_no, "
+                        "open_time=excluded.open_time, result_number=excluded.result_number, "
+                        "source=excluded.source, verified_at=excluded.verified_at",
+                        (str(head.issue), accepted[0]['open_time'], head.result, source, now.isoformat()),
+                    )
+                return accepted
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _existing_pc28_draw_stamps(conn, draws):
+        if not draws:
+            return {}
+        keys = [str(d['issue_no']) for d in draws]
+        rows = conn.execute(
+            f"SELECT issue_no,open_time,result_number FROM lottery_draws WHERE lottery_type='pc28' "
+            f"AND issue_no IN ({','.join('?' for _ in keys)})", keys,
+        )
+        return {row['issue_no']: dict(row) for row in rows}
+
+    @staticmethod
+    def _write_draws(conn, lottery_type, draws):
+        conn.executemany(
             '''
             INSERT INTO lottery_draws (
                 lottery_type, issue_no, draw_date, draw_time, open_time,
@@ -1722,9 +1797,6 @@ class Database:
                 for draw in draws
             ]
         )
-        conn.commit()
-        conn.close()
-
     # ============= user_consensus_rules CRUD =============
 
     def save_user_consensus_rules(

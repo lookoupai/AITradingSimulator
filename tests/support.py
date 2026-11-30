@@ -63,12 +63,14 @@ def fresh_app_harness():
         'AUTO_PREDICTION': os.environ.get('AUTO_PREDICTION'),
         'DATABASE_PATH': os.environ.get('DATABASE_PATH'),
         'NOTIFICATION_WORKER_ENABLED': os.environ.get('NOTIFICATION_WORKER_ENABLED'),
-        'EXTERNAL_COLLECTOR_ENABLED': os.environ.get('EXTERNAL_COLLECTOR_ENABLED')
+        'EXTERNAL_COLLECTOR_ENABLED': os.environ.get('EXTERNAL_COLLECTOR_ENABLED'),
+        'PC28_TRUSTED_SIMULATOR_EXECUTION': os.environ.get('PC28_TRUSTED_SIMULATOR_EXECUTION')
     }
     os.environ['AUTO_PREDICTION'] = 'false'
     os.environ['DATABASE_PATH'] = db_path
     os.environ['NOTIFICATION_WORKER_ENABLED'] = 'false'
     os.environ['EXTERNAL_COLLECTOR_ENABLED'] = 'false'
+    os.environ['PC28_TRUSTED_SIMULATOR_EXECUTION'] = 'false'
 
     try:
         _purge_repo_modules()

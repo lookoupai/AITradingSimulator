@@ -251,13 +251,17 @@ def _log_runtime_event(level: str, event: str, **fields):
 
 
 def _snapshot_pc28_draw_state() -> dict:
-    recent_draws = db.get_recent_draws('pc28', limit=2)
-    latest_draw = recent_draws[0] if recent_draws else None
-    previous_draw = recent_draws[1] if len(recent_draws) > 1 else None
-    next_issue = None
-    latest_issue = str((latest_draw or {}).get('issue_no') or '').strip()
-    if latest_issue.isdigit():
-        next_issue = str(int(latest_issue) + 1).zfill(len(latest_issue))
+    if not pc28_service.trusted_execution_enabled:
+        recent_draws = db.get_recent_draws('pc28', limit=2)
+        latest_draw = recent_draws[0] if recent_draws else None
+        previous_draw = recent_draws[1] if len(recent_draws) > 1 else None
+        latest_issue = str((latest_draw or {}).get('issue_no') or '').strip()
+        next_issue = str(int(latest_issue) + 1).zfill(len(latest_issue)) if latest_issue.isdigit() else None
+    else:
+        latest_draw = db.get_pc28_trusted_draw()
+        latest_issue = str((latest_draw or {}).get('issue_no') or '')
+        previous_draw = db.get_draw_by_issue('pc28', str(int(latest_issue) - 1)) if latest_issue.isdigit() else None
+        next_issue = pc28_service.get_execution_target(db) or None
     return {
         'latest_draw_issue_no': latest_draw.get('issue_no') if latest_draw else None,
         'latest_draw_open_time': latest_draw.get('open_time') if latest_draw else None,
@@ -3342,7 +3346,14 @@ def _get_pc28_predictor_dashboard_data(predictor_id: int) -> dict:
     try:
         overview = pc28_service.build_overview(history_limit=20)
         if overview.get('recent_draws'):
-            db.upsert_draws('pc28', overview['recent_draws'])
+            if pc28_service.trusted_execution_enabled:
+                accepted = pc28_service.accept_recent_draws(db, overview['recent_draws'], source=overview['recent_source'])
+                head = db.get_pc28_trusted_draw()
+                overview['recent_draws'] = accepted
+                overview['latest_draw'] = accepted[0] if accepted else head
+                overview['next_issue_no'] = pc28_service.get_execution_target(db) or None
+            else:
+                db.upsert_draws('pc28', overview['recent_draws'])
     except Exception:
         latest_draw = draws[0] if draws else None
         overview = {
@@ -4141,7 +4152,14 @@ def get_pc28_overview():
     try:
         overview = pc28_service.build_overview(history_limit=max(5, min(limit, 50)))
         if overview.get('recent_draws'):
-            db.upsert_draws('pc28', overview['recent_draws'])
+            if pc28_service.trusted_execution_enabled:
+                accepted = pc28_service.accept_recent_draws(db, overview['recent_draws'], source=overview['recent_source'])
+                head = db.get_pc28_trusted_draw()
+                overview['recent_draws'] = accepted
+                overview['latest_draw'] = accepted[0] if accepted else head
+                overview['next_issue_no'] = pc28_service.get_execution_target(db) or None
+            else:
+                db.upsert_draws('pc28', overview['recent_draws'])
         return jsonify(_serialize_overview(overview))
     except Exception as exc:
         cached_draws = db.get_recent_draws('pc28', limit=max(5, min(limit, 50)))
@@ -6037,7 +6055,13 @@ def export_predictor_signals(predictor_id: int):
     if not access.get('allowed'):
         return jsonify({'error': '该方案未公开分享信号导出；请使用方案所有者会话或导出授权 Token'}), 403
 
-    latest_prediction = db.get_latest_prediction(predictor_id)
+    if view == 'execution' and pc28_service.trusted_execution_enabled:
+        issue_no = pc28_service.get_execution_target(db)
+        latest_prediction = db.get_prediction_by_issue(predictor_id, issue_no) if issue_no else None
+        if latest_prediction and latest_prediction.get('status') != 'pending':
+            latest_prediction = None
+    else:
+        latest_prediction = db.get_latest_prediction(predictor_id)
     if not latest_prediction:
         return _signal_export_response({
             'predictor_id': predictor_id,
@@ -6579,6 +6603,7 @@ def export_pc28_consensus_signals():
         payload = build_pc28_consensus_execution_export(
             db,
             predictor_ids=predictor_ids,
+            target_issue_no=(pc28_service.get_execution_target(db) or '') if pc28_service.trusted_execution_enabled else None,
             field=request.args.get('field') or 'odd_even',
             min_agreement=min_agreement,
             min_historical_rate=min_historical_rate,
@@ -6622,6 +6647,7 @@ def export_pc28_best_pair_signals():
         payload = build_pc28_best_pair_execution_export(
             db,
             predictor_ids=predictor_ids,
+            target_issue_no=(pc28_service.get_execution_target(db) or '') if pc28_service.trusted_execution_enabled else None,
             field=request.args.get('field') or 'combo',
             min_historical_rate=min_historical_rate,
             min_historical_sample=min_historical_sample,

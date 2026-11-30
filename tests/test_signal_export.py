@@ -1,11 +1,44 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from tests.support import create_predictor, fresh_app_harness
+from services.consensus_analysis_service import build_pc28_consensus_execution_export
 
 
 class SignalExportTests(unittest.TestCase):
+    def test_trusted_execution_exports_only_the_trusted_target_issue(self):
+        with fresh_app_harness() as harness:
+            client, user_id = harness.make_client()
+            predictor_ids = [
+                create_predictor(harness, user_id, 'pc28', name=f'可信方案{i}')
+                for i in range(2)
+            ]
+            for predictor_id in predictor_ids:
+                for issue_no, value in [('9000100', '小'), ('3512594', '大')]:
+                    harness.db.upsert_prediction({
+                        'predictor_id': predictor_id, 'lottery_type': 'pc28', 'issue_no': issue_no,
+                        'requested_targets': ['big_small'], 'prediction_big_small': value,
+                        'prediction_odd_even': None, 'prediction_combo': None,
+                        'prediction_number': None, 'confidence': 0.7,
+                        'reasoning_summary': 'issue selector test', 'raw_response': '', 'prompt_snapshot': '',
+                        'status': 'pending', 'error_message': None, 'actual_number': None,
+                        'actual_big_small': None, 'actual_odd_even': None, 'actual_combo': None,
+                        'hit_number': None, 'hit_big_small': None, 'hit_odd_even': None,
+                        'hit_combo': None, 'settled_at': None,
+                    })
+            harness.module.pc28_service.trusted_execution_enabled = True
+            with patch.object(harness.module.pc28_service, 'get_execution_target', return_value='3512594'):
+                single = client.get(f'/api/export/predictors/{predictor_ids[0]}/signals?view=execution').get_json()
+                consensus = build_pc28_consensus_execution_export(
+                    harness.db, predictor_ids=predictor_ids, field='big_small',
+                    min_agreement=2, min_historical_sample=0, time_window_days=7,
+                    target_issue_no='3512594',
+                )
+            self.assertEqual(single['items'][0]['issue_no'], '3512594')
+            self.assertEqual([item['issue_no'] for item in consensus['items']], ['3512594'])
+
     def test_export_pc28_best_pair_selects_highest_current_consensus_rate(self):
         with fresh_app_harness() as harness:
             client, user_id = harness.make_client()

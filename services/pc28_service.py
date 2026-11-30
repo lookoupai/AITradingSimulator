@@ -4,15 +4,18 @@ PC28 数据服务
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import requests
 
 import config
 from utils.pc28 import derive_pc28_attributes, next_issue_no, parse_pc28_number
+from services.pc28_trusted_draw import Draw, accepted_draws, target_issue
 from utils.timezone import get_current_beijing_time_str, parse_beijing_time
 
 
@@ -43,6 +46,10 @@ class PC28Service:
         self._official_dashboard_failure_lock = threading.Lock()
         # 复用连接可省去每次请求的 TLS 握手，官方源单次耗时能降约四成
         self._session = requests.Session()
+        self.trusted_execution_enabled = (
+            __import__('os').getenv('PC28_TRUSTED_SIMULATOR_EXECUTION', '').strip().lower()
+            in {'1', 'true', 'yes', 'on'}
+        )
 
     def _http_get(self, url: str, params: Optional[dict] = None, timeout: Optional[float] = None) -> requests.Response:
         return self._session.get(
@@ -222,10 +229,68 @@ class PC28Service:
             return {}
 
     def sync_recent_draws(self, db, limit: int = 120) -> list[dict]:
-        """同步最近开奖到本地数据库"""
-        draws = self.fetch_recent_draws(limit=limit)
-        db.upsert_draws('pc28', draws)
-        return draws
+        """同步最近开奖；可信执行模式先验证锚点和跨源证据。"""
+        draws, source = self._fetch_recent_draws_with_source(limit=limit)
+        if not self.trusted_execution_enabled:
+            db.upsert_draws('pc28', draws)
+            return draws
+        return self.accept_recent_draws(db, draws, source=source)
+
+    def accept_recent_draws(self, db, draws, *, source, now=None):
+        now = now or datetime.now(timezone.utc)
+        anchor = db.get_pc28_trusted_draw()
+        _, candidate = accepted_draws(anchor, draws, (), now=now)
+        anchor_stamp = Draw.parse(anchor)
+        seen = [stamp for row in draws if (stamp := Draw.parse(row)) is not None]
+        needs_comparison = anchor_stamp is None or (
+            candidate == anchor_stamp and any(
+                stamp.opened > anchor_stamp.opened and stamp.issue > anchor_stamp.issue for stamp in seen
+            )
+        )
+        corroboration = []
+        if needs_comparison:
+            for alternate, fetcher in (
+                ('jnd', self._fetch_jnd_recent_draws),
+                ('feiji', self._fetch_feiji_recent_draws),
+                ('official', self._fetch_official_recent_draws),
+            ):
+                if alternate == source:
+                    continue
+                try:
+                    rows = fetcher(100)
+                except (ValueError, RuntimeError, requests.RequestException):
+                    continue
+                _, confirmed = accepted_draws(anchor, draws, rows, now=now)
+                if confirmed is not None and confirmed != anchor_stamp:
+                    corroboration = rows
+                    source = f'{source}+{alternate}'
+                    break
+        accepted = db.store_pc28_verified_draws(draws, corroboration, source=source, now=now)
+        anchor = db.get_pc28_trusted_draw()
+        if anchor and not anchor.get('combo') and any(
+            str(row.get('issue_no') or '') == str(anchor.get('issue_no') or '') for row in accepted
+        ):
+            full_anchor = db.get_draw_by_issue('pc28', str(anchor['issue_no']))
+            if full_anchor:
+                accepted = [
+                    full_anchor if str(row.get('issue_no') or '') == str(anchor['issue_no']) else row
+                    for row in accepted
+                ]
+        accepted_issues = {str(row['issue_no']) for row in accepted}
+        # Log a rejected head/new row, not the normal unchanged tail on bootstrap.
+        rejected = sorted({
+            stamp.issue for stamp in seen if str(stamp.issue) not in accepted_issues
+            and (anchor_stamp is None or stamp.issue >= anchor_stamp.issue)
+        })
+        if rejected:
+            logging.getLogger('ai_trading_simulator.runtime').warning(
+                'PC28 draw validation: source=%s anchor=%s rejected=%s',
+                source, anchor_stamp.issue if anchor_stamp else None, rejected[-5:],
+            )
+        return accepted
+
+    def get_execution_target(self, db, *, now=None, min_remaining=40):
+        return target_issue(db.get_pc28_trusted_draw(), now=now, min_remaining=min_remaining)
 
     def build_overview(self, history_limit: int = 20) -> dict:
         """构建前端公开总览数据"""
@@ -266,6 +331,7 @@ class PC28Service:
             'next_issue_no': next_issue,
             'countdown': keno_snapshot.get('countdown', '00:00:00'),
             'recent_draws': draws,
+            'recent_source': recent_source,
             'omission_preview': self._build_omission_preview(omission_stats),
             'today_preview': self._build_today_preview(today_stats),
             'preview': preview,

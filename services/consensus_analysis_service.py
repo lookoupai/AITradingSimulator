@@ -443,6 +443,7 @@ def _fetch_pc28_predictions_as_items(
     only_pending: bool = False,
     time_window_days: int | None = None,
     recent_issues_limit: int | None = None,
+    target_issue_no: str | None = None,
     connection=None,
     as_of: datetime | None = None,
 ) -> list[dict]:
@@ -478,6 +479,8 @@ def _fetch_pc28_predictions_as_items(
         id, predictor_id, issue_no, status, created_at, settled_at,
         {pred_cols}, {hit_cols}, {actual_cols}
     """
+    if target_issue_no == '':
+        return []
     base_where = f"lottery_type = 'pc28' AND predictor_id IN ({placeholders})"
 
     status_clause = ''
@@ -488,13 +491,16 @@ def _fetch_pc28_predictions_as_items(
 
     time_clause = ''
     time_params: list[Any] = []
+    if target_issue_no is not None:
+        time_clause = ' AND issue_no = ?'
+        time_params.append(target_issue_no)
     if time_window_days is not None:
         try:
             window_days = max(1, int(time_window_days))
         except (TypeError, ValueError):
             window_days = 7
         cutoff = ((as_of or datetime.utcnow()) - timedelta(days=window_days)).strftime('%Y-%m-%d %H:%M:%S')
-        time_clause = " AND created_at >= ?"
+        time_clause += " AND created_at >= ?"
         time_params.append(cutoff)
 
     if recent_issues_limit is not None:
@@ -1752,7 +1758,7 @@ def _pc28_execution_history(db, predictor_ids, field, time_window_days, *, pairs
 
 
 def _build_pc28_execution_analysis(
-    db, *, predictor_ids, field, time_window_days, require_full_pool, pairs=False,
+    db, *, predictor_ids, field, time_window_days, require_full_pool, pairs=False, target_issue_no=None,
 ):
     """Execution exports need current votes and one historical metric only."""
     pool = _select_predictor_pool(db, user_id=None, lottery_type='pc28', predictor_ids=predictor_ids)
@@ -1763,7 +1769,7 @@ def _build_pc28_execution_analysis(
         return analysis
     pending = _fetch_pc28_predictions_as_items(
         db, predictor_ids=ids, consensus_fields=('big_small', 'odd_even', 'combo') if pairs else (field,),
-        only_settled=False, only_pending=True,
+        only_settled=False, only_pending=True, target_issue_no=target_issue_no,
     )
     analysis['pending_voters_by_issue'] = _build_pending_voters_by_issue(pending, fields)
     if _resolve_require_full_pool(require_full_pool, predictor_ids):
@@ -1803,6 +1809,7 @@ def build_pc28_consensus_execution_export(
     min_historical_sample: int = 0,
     time_window_days: int | None = 7,
     require_full_pool: bool | None = None,
+    target_issue_no: str | None = None,
 ) -> dict:
     """生成单条可执行的 PC28 共识信号。
 
@@ -1829,6 +1836,7 @@ def build_pc28_consensus_execution_export(
         time_window_days=time_window_days,
         predictor_ids=predictor_ids,
         require_full_pool=require_full_pool,
+        target_issue_no=target_issue_no,
     )
     pool = analysis.get('predictors') or []
     pool_ids = sorted(int(item['id']) for item in pool if item.get('id') is not None)
@@ -1978,6 +1986,7 @@ def build_pc28_best_pair_execution_export(
     min_historical_sample: int = 300,
     time_window_days: int = 30,
     require_full_pool: bool | None = None,
+    target_issue_no: str | None = None,
 ) -> dict:
     """从当期同值共识的 PC28 方案对中选择历史命中率最高者。
 
@@ -2002,6 +2011,7 @@ def build_pc28_best_pair_execution_export(
         time_window_days=window_days,
         predictor_ids=predictor_ids,
         require_full_pool=require_full_pool,
+        target_issue_no=target_issue_no,
         pairs=True,
     )
     pool = analysis.get('predictors') or []
