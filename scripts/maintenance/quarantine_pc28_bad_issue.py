@@ -6,7 +6,10 @@ import argparse
 import json
 import sqlite3
 import sys
+from pathlib import Path
 from datetime import datetime, timezone
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from services.pc28_trusted_draw import Draw
 
