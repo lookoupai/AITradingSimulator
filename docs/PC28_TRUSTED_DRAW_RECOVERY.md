@@ -4,8 +4,8 @@ The simulator is the source of prediction signals; the execution platform schedu
 
 ## What changes
 
-- The simulator persists a single trusted PC28 head. A first seed must match a consecutive issue/time/result pair from the official feed and one independent feed. JND is preferred; Feiji can provide the corroboration when JND is unavailable.
-- Every new draw is checked against the trusted head. The head advances through continuous 210-second issues. A gap is accepted only when elapsed time permits it and both sources agree on a consecutive pair. A same-issue result conflict, impossible issue jump, future timestamp, or unverified feed leaves the head unchanged.
+- The simulator persists a single trusted PC28 head. A first seed must match two consecutive issue/result rows from the official feed and one independent feed. Official开奖 timestamps provide the clock; JND is preferred for corroboration and Feiji can confirm issue/result when JND is unavailable.
+- Every new draw is checked against the trusted head. The head advances through continuous 210-second issues. A gap is accepted only when elapsed official time permits it and both sources agree on a consecutive issue/result pair. A same-issue result conflict, impossible issue jump, future timestamp, or unverified feed leaves the head unchanged.
 - Predictions use the trusted head and only target its immediate next issue while it remains inside the existing send window. Single-model, consensus, and best-pair execution exports query that exact pending issue.
 - The execution platform applies the same target to Simulator-source signal selection and rechecks at job pull and immediately before sending. An older or higher-numbered issue cannot be claimed, sent, or retried. This scope is the ai_trading_simulator_export source type for PC28; other sources retain their current path.
 - Stale rows remain reviewable in dedicated quarantine tables. Sent, rejected, or unconfirmed execution attempts are never rewritten.
