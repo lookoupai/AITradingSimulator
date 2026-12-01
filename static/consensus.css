@@ -144,6 +144,7 @@
 }
 
 .consensus-chip .badge.machine { background: rgba(102, 192, 144, 0.18); color: #66c090; }
+.consensus-chip .badge.external { background: rgba(218, 173, 90, 0.18); color: #daad5a; }
 .consensus-chip .sample { color: var(--muted, #888); margin-left: 4px; font-size: 0.75rem; }
 
 .consensus-filter-bar {

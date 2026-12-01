@@ -491,6 +491,7 @@ class PublicPredictorPage {
             <div class="hero-metric">
                 <span class="mini-label">发布者</span>
                 <strong>${this.escapeHtml(predictor.username || '--')}</strong>
+                ${predictor.engine_type === 'external' ? `<span class="hint-text">${this.escapeHtml([predictor.engine_type_label, predictor.external_source_name, predictor.execution_label].filter(Boolean).join(' · '))}</span>` : ''}
             </div>
             <div class="hero-metric">
                 <span class="mini-label">主玩法 / 公开层级</span>

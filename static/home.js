@@ -413,7 +413,7 @@ class HomePage {
                 <td>${index + 1}</td>
                 <td>
                     <strong>${this.escapeHtml(item.predictor_name)}</strong><br>
-                    <span class="hint-text">${this.escapeHtml(item.username)} · ${this.escapeHtml(item.model_name)}</span>
+                    <span class="hint-text">${this.escapeHtml([item.username, item.engine_type_label, item.external_source_name, item.execution_label].filter(Boolean).join(' · '))}</span>
                 </td>
                 <td>${this.escapeHtml((item.lottery_label || '--') + ' / ' + (item.primary_metric_label || '--'))}</td>
                 <td>${this.escapeHtml(item.metric_label || '--')}</td>
@@ -440,7 +440,7 @@ class HomePage {
                     </div>
                     <span class="home-card-badge">${this.escapeHtml(item.share_level_label || '--')}</span>
                 </div>
-                <p class="home-card-meta">${this.escapeHtml(item.username)} · ${this.escapeHtml(item.model_name || '--')}</p>
+                <p class="home-card-meta">${this.escapeHtml([item.username, item.engine_type_label, item.external_source_name, item.execution_label].filter(Boolean).join(' · '))}</p>
                 <strong>${this.escapeHtml(item.predictor_name)}</strong>
                 <div class="home-card-row">
                     <span>${this.escapeHtml((item.lottery_label || '--') + ' / ' + (item.primary_metric_label || '--'))}</span>

@@ -525,7 +525,7 @@ class AdminPage {
                 <td>${this.escapeHtml(item.username || '--')}</td>
                 <td>
                     <strong>${this.escapeHtml(item.name)}</strong><br>
-                    <span class="hint-text">${this.escapeHtml(item.model_name || '--')}</span>
+                    <span class="hint-text">${this.escapeHtml([item.engine_type_label, item.external_source_name, item.execution_label].filter(Boolean).join(' · '))}</span>
                 </td>
                 <td>${this.escapeHtml(item.primary_metric_label || '--')}</td>
                 <td>
@@ -552,7 +552,7 @@ class AdminPage {
                     <div class="detail-list">
                         <div class="detail-row"><span class="detail-label">方案</span><strong>${this.escapeHtml(item.name || '--')}</strong></div>
                         <div class="detail-row"><span class="detail-label">ID / 用户</span><strong>${this.escapeHtml(String(item.id || '--'))} / ${this.escapeHtml(item.username || '--')}</strong></div>
-                        <div class="detail-row"><span class="detail-label">模型</span><strong>${this.escapeHtml(item.model_name || '--')}</strong></div>
+                        <div class="detail-row"><span class="detail-label">执行引擎</span><strong>${this.escapeHtml([item.engine_type_label, item.external_source_name, item.execution_label].filter(Boolean).join(' · '))}</strong></div>
                         <div class="detail-row"><span class="detail-label">主玩法</span><strong>${this.escapeHtml(item.primary_metric_label || '--')}</strong></div>
                         <div class="detail-row"><span class="detail-label">默认收益规则/玩法</span><strong>${this.escapeHtml(item.profit_rule_label || '--')} / ${this.escapeHtml(item.profit_default_metric_label || '--')}</strong></div>
                         <div class="detail-row"><span class="detail-label">公开层级</span><strong>${this.escapeHtml(item.share_level || '--')}</strong></div>

@@ -461,7 +461,13 @@ class PredictionApp {
         this.bindEvent('algorithmSource', 'change', () => this.updateLotteryForm());
         this.bindEvent('primaryMetric', 'change', () => this.syncProfitMetricOptions());
         ['targetNumber', 'targetBigSmall', 'targetOddEven', 'targetCombo'].forEach((id) => {
-            this.bindEvent(id, 'change', () => this.syncProfitMetricOptions());
+            this.bindEvent(id, 'change', () => {
+                if (this.getFormEngineType() === 'external') {
+                    this.constrainExternalMetricSelects(this.getSelectedFormTargets());
+                } else {
+                    this.syncProfitMetricOptions();
+                }
+            });
         });
         this.bindEvent('profitRuleId', 'change', () => this.saveCurrentFormState());
         this.bindEvent('profitDefaultMetric', 'change', () => this.saveCurrentFormState());
@@ -893,6 +899,10 @@ class PredictionApp {
         const hasSelectedProfitDefaultMetric = Object.prototype.hasOwnProperty.call(options, 'selectedProfitDefaultMetric');
         const hasSelectedAlgorithmKey = Object.prototype.hasOwnProperty.call(options, 'selectedAlgorithmKey');
         const currentType = document.getElementById('lotteryType')?.value || this.formLotteryType || 'pc28';
+        const engineSelect = document.getElementById('engineType');
+        const externalOption = engineSelect.querySelector('option[value="external"]');
+        externalOption.disabled = currentType !== 'pc28';
+        if (externalOption.disabled && engineSelect.value === 'external') engineSelect.value = 'ai';
         const currentEngineType = this.getFormEngineType();
         const selectedAlgorithmKey = hasSelectedAlgorithmKey
             ? (options.selectedAlgorithmKey || '')
@@ -978,10 +988,10 @@ class PredictionApp {
                 targetNumberInput.disabled = true;
             }
         }
-        if (isExternalEngine && this.currentLotteryType !== null) {
+        if (isExternalEngine) {
             this.syncExternalEngineSelects(options);
-            this.applyExternalTargetConstraint();
         }
+        document.getElementById('historyWindow').closest('label').hidden = isExternalEngine;
         const fallbackField = document.getElementById('userAlgorithmFallbackField');
         if (fallbackField) {
             fallbackField.style.display = showMachineAlgorithm && algorithmSource === 'user' ? '' : 'none';
@@ -990,7 +1000,7 @@ class PredictionApp {
             .forEach((id) => {
                 const element = document.getElementById(id);
                 if (element) {
-                    element.style.display = showMachineAlgorithm ? 'none' : '';
+                    element.style.display = currentEngineType === 'ai' ? '' : 'none';
                 }
             });
         document.getElementById('promptAssistantActions').style.display = showPromptAssistant ? 'flex' : 'none';
@@ -2656,6 +2666,10 @@ class PredictionApp {
         if (predictor.engine_type === 'machine') {
             return `machine:${predictor.algorithm_key || predictor.execution_label || predictor.id}`;
         }
+        if (predictor.engine_type === 'external') {
+            const binding = predictor.external_binding || {};
+            return `external:${binding.external_source_id || 0}:${binding.external_model_key || predictor.id}`;
+        }
         return `ai:${(predictor.prediction_method || predictor.execution_label || predictor.id || '').trim()}`;
     }
 
@@ -2665,6 +2679,10 @@ class PredictionApp {
         }
         if (predictor.engine_type === 'machine') {
             return `机器 / ${predictor.algorithm_label || predictor.execution_label || '--'}`;
+        }
+        if (predictor.engine_type === 'external') {
+            const binding = predictor.external_binding || {};
+            return `外部 / ${binding.source_name || '外部来源'} · ${binding.model_name || predictor.execution_label || '--'}`;
         }
         return `AI / ${predictor.prediction_method || predictor.execution_label || '--'}`;
     }
@@ -2986,6 +3004,8 @@ class PredictionApp {
         if (!container) {
             return;
         }
+        const panel = container.closest('section');
+        if (panel) panel.hidden = Boolean(predictor && (predictor.engine_type || 'ai') !== 'ai');
 
         if (!predictor) {
             container.className = 'prediction-summary empty-panel';
@@ -4791,7 +4811,6 @@ class PredictionApp {
         this.renderPresetCards();
         this.showModal();
         if ((data.engine_type || '') === 'external') {
-            this.applyExternalTargetConstraint();
             this.showExportTokenBlock(data.id);
         } else {
             this.hideExportTokenBlock();
@@ -5984,6 +6003,9 @@ class PredictionApp {
             prediction_targets: predictionTargets
         };
         if (engineType === 'external') {
+            for (const field of ['api_key', 'api_mode', 'api_url', 'model_name', 'temperature', 'data_injection_mode', 'system_prompt']) {
+                delete formData[field];
+            }
             formData.external_source_id = document.getElementById('externalSourceId')?.value || '';
             formData.external_model_key = document.getElementById('externalModelKey')?.value || '';
             formData.prediction_targets = predictionTargets.filter((target) => target !== 'number');
@@ -6033,10 +6055,10 @@ class PredictionApp {
         `).join('');
         const activeSource = sources.find((source) => String(source.source_id) === previousSource) || sources[0];
         sourceSelect.value = String(activeSource.source_id);
-        this.syncExternalModelOptions(options.selectedExternalModelKey || '');
+        this.syncExternalModelOptions(options.selectedExternalModelKey ?? modelSelect.value, options.selectedTargets);
     }
 
-    syncExternalModelOptions(selectedKey = '') {
+    syncExternalModelOptions(selectedKey = '', selectedTargets = null) {
         const sourceSelect = document.getElementById('externalSourceId');
         const modelSelect = document.getElementById('externalModelKey');
         if (!sourceSelect || !modelSelect) {
@@ -6052,10 +6074,11 @@ class PredictionApp {
         `).join('');
         const keys = source.models.map((model) => model.model_key);
         modelSelect.value = keys.includes(selectedKey) ? selectedKey : keys[0];
-        this.applyExternalTargetConstraint();
+        this.applyExternalTargetConstraint(selectedTargets);
     }
 
-    applyExternalTargetConstraint() {
+    applyExternalTargetConstraint(selectedTargets = null) {
+        if (this.getFormEngineType() !== 'external') return;
         // 外部算法只输出自己那一类预测：选中模型后自动勾选其支持的目标并禁用其余
         const sourceSelect = document.getElementById('externalSourceId');
         const modelSelect = document.getElementById('externalModelKey');
@@ -6078,13 +6101,13 @@ class PredictionApp {
                     return;
                 }
                 input.disabled = !supported.includes(target);
-                input.checked = supported.includes(target);
+                input.checked = supported.includes(target) && (!selectedTargets || selectedTargets.includes(target));
             });
             if (hint) {
                 const labels = { big_small: '大/小', odd_even: '单/双', combo: '组合' };
                 hint.textContent = `该算法仅输出${supported.map((target) => labels[target] || target).join('、')}预测，方案目标已自动匹配；绑定修改只影响之后的预测，历史记录保留当时的模型与结果。`;
             }
-            this.constrainExternalMetricSelects(supported);
+            this.constrainExternalMetricSelects(this.getSelectedFormTargets());
         } else if (hint) {
             hint.textContent = '模型列表由管理员开放；绑定修改只影响之后的预测，历史记录保留当时的模型与结果。';
         }
@@ -6096,20 +6119,13 @@ class PredictionApp {
         const primarySelect = document.getElementById('primaryMetric');
         if (primarySelect) {
             const previousValue = primarySelect.value;
-            const options = Array.from(primarySelect.options).map((option) => option.value);
-            const allowed = options.filter((value) => allowedMetrics.includes(value));
-            if (allowed.length && !allowed.includes(previousValue)) {
-                primarySelect.value = allowed[0];
-            }
+            this.renderPrimaryMetricOptions(this.getFormLotteryType(), previousValue);
+            Array.from(primarySelect.options).forEach(option => {
+                if (!allowedMetrics.includes(option.value)) option.remove();
+            });
+            if (allowedMetrics.includes(previousValue)) primarySelect.value = previousValue;
         }
         this.syncProfitMetricOptions(this.getFormLotteryType(), null);
-        const profitSelect = document.getElementById('profitDefaultMetric');
-        if (profitSelect && profitSelect.value && !allowedMetrics.includes(profitSelect.value)) {
-            const profitOptions = Array.from(profitSelect.options).map((option) => option.value);
-            if (profitOptions.length && !profitOptions.every((value) => allowedMetrics.includes(value))) {
-                profitSelect.value = profitOptions.find((value) => allowedMetrics.includes(value)) || profitOptions[0];
-            }
-        }
     }
 
     syncProfitMetricOptions(lotteryType = this.getFormLotteryType(), preferredValue = null) {
@@ -6188,11 +6204,12 @@ class PredictionApp {
         const payload = this.collectFormData();
         payload.predictor_id = predictorId ? Number(predictorId) : null;
         const isMachineEngine = payload.engine_type === 'machine';
+        const isExternal = payload.engine_type === 'external';
 
         const button = document.getElementById('testPredictorBtn');
         button.disabled = true;
-        button.textContent = isMachineEngine ? '检查中...' : '测试中...';
-        this.showTestResult('info', isMachineEngine ? '正在检查机器算法配置，请稍候...' : '正在测试模型连通性，请稍候...');
+        button.textContent = isMachineEngine || isExternal ? '检查中...' : '测试中...';
+        this.showTestResult('info', isExternal ? '正在检查外部来源和模型绑定…' : (isMachineEngine ? '正在检查机器算法配置，请稍候...' : '正在测试模型连通性，请稍候...'));
 
         try {
             const response = await fetch('/api/predictors/test', {
@@ -6203,16 +6220,16 @@ class PredictionApp {
             });
             const data = await response.json();
             if (!response.ok) {
-                throw new Error(data.error || '模型测试失败');
+                throw new Error(data.error || (isExternal ? '绑定检查失败' : '模型测试失败'));
             }
 
             const preview = data.response_preview || '模型已返回响应';
-            this.showTestResult('success', this.buildTestResultMessage(data, preview));
+            this.showTestResult('success', isExternal ? data.message : this.buildTestResultMessage(data, preview));
         } catch (error) {
             this.showTestResult('error', error.message);
         } finally {
             button.disabled = false;
-            button.textContent = isMachineEngine ? '检查算法' : '测试模型';
+            button.textContent = isExternal ? '检查绑定' : (isMachineEngine ? '检查算法' : '测试模型');
         }
     }
 
@@ -6927,7 +6944,6 @@ class PredictionApp {
                 <div class="prediction-section-head">
                     <div>
                         <span class="mini-label">执行方式</span>
-                        <p class="section-hint">这里说明当前方案到底是模型驱动，还是内置机器算法驱动。</p>
                     </div>
                 </div>
                 <div class="prediction-grid prediction-grid-compact">

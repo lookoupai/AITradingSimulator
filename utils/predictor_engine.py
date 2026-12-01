@@ -186,6 +186,8 @@ def get_algorithm_label(lottery_type: str, engine_type: str, algorithm_key) -> s
 
 def get_algorithm_description(lottery_type: str, engine_type: str, algorithm_key) -> str:
     normalized_engine_type = normalize_engine_type(engine_type)
+    if normalized_engine_type == 'external':
+        return '采用绑定外部来源发布的预测结果。'
     if normalized_engine_type != 'machine':
         return '按模型与提示词动态生成预测结果。'
 

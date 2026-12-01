@@ -832,6 +832,7 @@ def _resolve_predictor_runtime_status(predictor: dict) -> tuple[str, str]:
 
 
 def _serialize_predictor(predictor: dict) -> dict:
+    predictor = {**predictor, **_serialize_external_binding(predictor)}
     lottery_type = normalize_lottery_type(predictor.get('lottery_type'))
     lottery_definition = get_lottery_definition(lottery_type)
     share_level = predictor.get('share_level') or ('records' if predictor.get('share_predictions') else 'stats_only')
@@ -925,7 +926,9 @@ def _serialize_predictor(predictor: dict) -> dict:
         'public_path': public_links['path'],
         'public_url': public_links['url'],
         'public_page_available': _is_predictor_publicly_available(predictor),
-        **_serialize_external_binding(predictor)
+        'external_binding': predictor['external_binding'],
+        'external_source_name': predictor.get('external_source_name'),
+        'external_model_name': predictor.get('external_model_name')
     }
     return data
 
@@ -935,7 +938,10 @@ def _serialize_external_binding(predictor: dict) -> dict:
     engine_type = normalize_engine_type(predictor.get('engine_type'))
     if engine_type != 'external':
         return {'external_binding': None}
-    source_id = int(predictor.get('external_source_id') or 0)
+    try:
+        source_id = int(predictor.get('external_source_id') or 0)
+    except (TypeError, ValueError):
+        source_id = 0
     model_key = str(predictor.get('external_model_key') or '').strip()
     source = db.get_external_source(source_id) if source_id else None
     model = db.get_external_model(source_id, model_key) if source_id and model_key else None
@@ -1616,6 +1622,7 @@ def _serialize_admin_predictor(item: dict) -> dict:
         algorithm_description = user_algorithm.get('description') or algorithm_description
     return {
         'id': item['id'],
+        'external_source_name': item.get('external_source_name') if engine_type == 'external' else None,
         'user_id': item['user_id'],
         'username': item.get('username'),
         'name': item['name'],
@@ -2116,6 +2123,7 @@ def _build_public_predictor_rankings(sort_by: str = 'recent100', metric: str = '
         user = db.get_user_by_id(predictor['user_id'])
 
         ranked_items.append({
+            **_public_engine_fields(predictor),
             'predictor_id': predictor['id'],
             'predictor_name': predictor['name'],
             'username': user['username'] if user else 'unknown',
@@ -2166,6 +2174,16 @@ def _build_public_predictor_rankings(sort_by: str = 'recent100', metric: str = '
     return ranked_items[:limit]
 
 
+def _public_engine_fields(predictor: dict) -> dict:
+    engine = normalize_engine_type(predictor.get('engine_type'))
+    return {
+        'engine_type': engine,
+        'engine_type_label': get_engine_type_label(engine),
+        'execution_label': resolve_execution_label(predictor),
+        'external_source_name': predictor.get('external_source_name') if engine == 'external' else None
+    }
+
+
 def _get_public_predictor_detail(predictor_id: int) -> dict:
     predictor = db.get_predictor(predictor_id, include_secret=False)
     if not _is_predictor_publicly_available(predictor):
@@ -2202,6 +2220,7 @@ def _get_public_predictor_detail(predictor_id: int) -> dict:
             'id': predictor['id'],
             'name': predictor['name'],
             'username': user['username'] if user else 'unknown',
+            **_public_engine_fields({**predictor, **_serialize_external_binding(predictor)}),
             'lottery_type': lottery_type,
             'lottery_label': get_lottery_definition(lottery_type).label,
             'model_name': predictor['model_name'],
@@ -2559,6 +2578,7 @@ def _validate_predictor_payload(
     external_source_id = None
     external_model_key = ''
     if engine_type == 'external':
+        external_model = None
         if lottery_type != 'pc28':
             errors.append('外部预测目前仅支持加拿大28')
         fallback_external_source_id = existing_predictor.get('external_source_id') if existing_predictor else None
@@ -2592,13 +2612,12 @@ def _validate_predictor_payload(
         if not prediction_targets:
             errors.append('外部预测至少选择一个目标：大小 / 单双 / 组合')
         elif external_source_id is not None and external_model_key:
-            external_model_for_targets = db.get_external_model(external_source_id, external_model_key)
-            supported_targets = set(external_model_for_targets.get('supported_targets') or []) if external_model_for_targets else set()
-            if supported_targets and not (set(prediction_targets) & supported_targets):
+            supported_targets = set((external_model or {}).get('supported_targets') or [])
+            if supported_targets and not set(prediction_targets).issubset(supported_targets):
                 from utils.pc28 import TARGET_LABELS as _TARGET_LABELS
                 supported_label = '、'.join(_TARGET_LABELS.get(target, target) for target in sorted(supported_targets))
                 errors.append(
-                    f"模型「{(external_model_for_targets or {}).get('display_name') or external_model_key}」仅支持{supported_label}预测，请调整预测目标"
+                    f"模型「{external_model.get('display_name') or external_model_key}」仅支持{supported_label}预测，请调整预测目标"
                 )
 
     if not name:
@@ -2608,7 +2627,10 @@ def _validate_predictor_payload(
         if engine_type == 'ai':
             errors.append('API Key 不能为空')
 
-    if existing_predictor is not None and not api_key:
+    if engine_type == 'external':
+        api_key = api_url = model_name = system_prompt = ''
+        api_mode = 'auto'
+    elif existing_predictor is not None and not api_key:
         api_key = existing_predictor.get('api_key', '')
 
     if engine_type == 'ai' and not api_url:
@@ -5541,7 +5563,7 @@ def check_predictor_prompt():
     if normalize_engine_type(resolved.get('engine_type')) != 'ai':
         return jsonify({
             'risk_level': 'low',
-            'summary': '当前方案使用内置机器算法，不依赖提示词与模型调用。',
+            'summary': f"当前方案使用{get_engine_type_label(resolved['engine_type'])}，无需提示词。",
             'issues': [],
             'detected_placeholders': [],
             'unknown_placeholders': [],
@@ -5588,7 +5610,7 @@ def optimize_predictor_prompt():
         return jsonify({'error': str(exc)}), 403
 
     if normalize_engine_type(resolved.get('engine_type')) != 'ai':
-        return jsonify({'error': '当前方案使用内置机器算法，不支持提示词优化'}), 400
+        return jsonify({'error': f"当前方案使用{get_engine_type_label(resolved['engine_type'])}，无需优化提示词"}), 400
 
     if not supports_prompt_assistant(resolved['lottery_type']):
         return jsonify({'error': '当前彩种暂不支持内置 AI 提示词优化'}), 400
@@ -5654,7 +5676,7 @@ def build_predictor_prompt_template():
         return jsonify({'error': str(exc)}), 403
 
     if normalize_engine_type(resolved.get('engine_type')) != 'ai':
-        return jsonify({'error': '当前方案使用内置机器算法，不需要生成网页 AI 提示词模板'}), 400
+        return jsonify({'error': f"当前方案使用{get_engine_type_label(resolved['engine_type'])}，无需生成提示词模板"}), 400
 
     return jsonify({
         'prompt_template': build_external_prompt_template(resolved, lottery_type=resolved['lottery_type'])
@@ -6535,6 +6557,8 @@ def _resolve_ai_config_for_user(data: dict) -> tuple[str, str, str, str]:
         current_uid = get_current_user_id()
         if int(predictor.get('user_id') or 0) != int(current_uid) and not get_current_user_is_admin():
             raise PermissionError('无权使用该方案的 AI 配置')
+        if normalize_engine_type(predictor.get('engine_type')) != 'ai':
+            raise ValueError('请选择 AI 引擎的方案或填写自定义 API 配置')
         api_key = api_key or str(predictor.get('api_key') or '').strip()
         api_url = api_url or str(predictor.get('api_url') or '').strip()
         model_name = model_name or str(predictor.get('model_name') or '').strip()

@@ -51,6 +51,53 @@ class ExternalPredictorValidationTests(unittest.TestCase):
         self.addCleanup(self.harness_context.__exit__, None, None, None)
         self.source = seed_source(self.harness)
 
+    def test_engine_switch_clears_ai_pause_and_uses_external_identity_across_views(self):
+        client, uid = self.harness.make_client()
+        pid = create_predictor(self.harness, uid, 'pc28')
+        self.harness.db.update_predictor_runtime_state(pid, {'auto_paused': True, 'consecutive_ai_failures': 3})
+        binding = {'engine_type': 'external', 'external_source_id': self.source['id'],
+                   'external_model_key': 'quantum', 'prediction_targets': ['big_small', 'combo'],
+                   'primary_metric': 'combo', 'profit_default_metric': 'combo'}
+        response = client.put(f'/api/predictors/{pid}', json=binding)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertFalse(response.get_json()['predictor']['has_api_key'])
+        self.assertFalse(self.harness.db.get_predictor_runtime_state(pid)['auto_paused'])
+        self.assertIn(pid, [p['id'] for p in self.harness.db.get_enabled_predictors(exclude_auto_paused=True)])
+        rows = self.harness.db.get_admin_predictors_overview()
+        admin = self.harness.module._serialize_admin_predictor(next(row for row in rows if row['id'] == pid))
+        ranked = client.get('/api/public/predictors?lottery_type=pc28').get_json()['items'][0]
+        public = client.get(f'/api/public/predictors/{pid}').get_json()['predictor']
+        for view in (admin, ranked, public, response.get_json()['predictor']):
+            self.assertEqual(view['engine_type'], 'external')
+            self.assertEqual(view['execution_label'], '理论概率偏差')
+            self.assertEqual(view['external_source_name'], 'JND 公共来源')
+        self.assertNotIn('number', public['prediction_targets'])
+        pool = client.get('/api/consensus/analysis?scope=user&lottery_type=pc28').get_json()
+        self.assertEqual(pool['predictors'][0]['engine_type'], 'external')
+        self.assertEqual(pool['per_predictor'][0]['engine_type'], 'external')
+        check = client.post('/api/predictors/test', json={'predictor_id': pid})
+        self.assertIn('JND 公共来源', check.get_json()['message'])
+        chat = client.post('/api/consensus/chat', json={'predictor_id': pid, 'message': '分析'})
+        self.assertEqual(chat.status_code, 400)
+        self.assertIn('AI 引擎', chat.get_json()['error'])
+
+    def test_reject_partial_target_overlap_and_support_combo_derived_plays(self):
+        client, _ = self.harness.make_client()
+        db = self.harness.db
+        sid = self.source['id']
+        db.upsert_external_models(sid, [{'model_key': 'single', 'display_name': '大小模型',
+                                         'supported_targets': ['big_small']}], '2026-11-01 00:00:00')
+        db.set_external_models_enabled(sid, ['single'], True)
+        payload = {'name': '测试', 'lottery_type': 'pc28', 'engine_type': 'external',
+                   'external_source_id': sid, 'external_model_key': 'single',
+                   'prediction_targets': ['big_small', 'combo'], 'primary_metric': 'combo',
+                   'profit_default_metric': 'kill_group'}
+        result = client.post('/api/predictors', json=payload)
+        self.assertEqual(result.status_code, 400)
+        self.assertIn('仅支持', result.get_json()['error'])
+        payload['external_model_key'] = 'quantum'
+        self.assertEqual(client.post('/api/predictors', json=payload).status_code, 200)
+
     def test_create_external_predictor_success(self):
         client, user_id = self.harness.make_client(username='alice')
         response = client.post('/api/predictors', json={

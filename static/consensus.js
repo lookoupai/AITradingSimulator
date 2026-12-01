@@ -167,11 +167,11 @@
                 const m = stat && stat.metrics ? (stat.metrics[f.key] || {}) : {};
                 return `${f.key}:${m.total || 0}`;
             });
-            const engineClass = p.engine_type === 'machine' ? 'machine' : 'ai';
+            const engineClass = ['machine', 'external'].includes(p.engine_type) ? p.engine_type : 'ai';
             return `
                 <span class="consensus-chip">
                     <strong>${escapeHtml(p.name)}</strong>
-                    <span class="badge ${engineClass}">${p.engine_type === 'machine' ? '机器' : 'AI'}</span>
+                    <span class="badge ${engineClass}">${engineLabel(engineClass)}</span>
                     <span class="sample">${escapeHtml(sampleParts.join(' / '))}</span>
                 </span>
             `;
@@ -586,7 +586,7 @@
             return `
                 <tr>
                     <td>${escapeHtml(p.predictor_name)}</td>
-                    <td>${p.engine_type === 'machine' ? '机器' : 'AI'}</td>
+                    <td>${engineLabel(p.engine_type)}</td>
                     ${fieldCells}
                 </tr>
             `;
@@ -626,6 +626,11 @@
     }
 
     // 组合命中率最优方案对导出：pc28touzhu 最常用来建档「单双共识」这类来源
+    function engineLabel(type) {
+        if (type === 'external') return '外部预测';
+        return type === 'machine' ? '机器算法' : 'AI';
+    }
+
     function buildBestPairConsensusUrl(predictorIds, rateFloor, sampleFloor, windowDays, field) {
         const p = new URLSearchParams();
         if (predictorIds && predictorIds.length) p.set('predictor_ids', predictorIds.join(','));

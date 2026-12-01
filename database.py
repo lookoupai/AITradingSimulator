@@ -1066,6 +1066,12 @@ class Database:
 
         conn = self.get_connection()
         cursor = conn.cursor()
+        if 'engine_type' in fields:
+            cursor.execute(
+                'DELETE FROM predictor_runtime_state WHERE predictor_id = ? AND EXISTS '
+                '(SELECT 1 FROM predictors WHERE id = ? AND engine_type != ?)',
+                (predictor_id, predictor_id, engine_type)
+            )
         cursor.execute(
             f'''
             UPDATE predictors
@@ -1131,8 +1137,11 @@ class Database:
         cursor = conn.cursor()
         cursor.execute(
             '''
-            SELECT * FROM predictors
-            ORDER BY created_at DESC
+            SELECT p.*, es.name AS external_source_name, em.display_name AS external_model_name
+            FROM predictors p
+            LEFT JOIN external_sources es ON es.id = p.external_source_id
+            LEFT JOIN external_models em ON em.source_id = p.external_source_id AND em.model_key = p.external_model_key
+            ORDER BY p.created_at DESC
             '''
         )
         rows = cursor.fetchall()
@@ -4885,6 +4894,8 @@ class Database:
                 p.user_id,
                 p.name,
                 p.lottery_type,
+                p.engine_type, p.algorithm_key, p.external_model_key,
+                es.name AS external_source_name, em.display_name AS external_model_name,
                 p.model_name,
                 p.primary_metric,
                 COALESCE(NULLIF(p.profit_default_metric, ''), p.primary_metric) AS profit_default_metric,
@@ -4924,6 +4935,8 @@ class Database:
                 END AS latest_prediction_update
             FROM predictors p
             JOIN users u ON u.id = p.user_id
+            LEFT JOIN external_sources es ON es.id = p.external_source_id
+            LEFT JOIN external_models em ON em.source_id = p.external_source_id AND em.model_key = p.external_model_key
             LEFT JOIN (
                 SELECT
                     predictor_id,
@@ -4991,13 +5004,13 @@ class Database:
                 (
                     SELECT COUNT(*)
                     FROM predictors p
-                    LEFT JOIN predictor_runtime_state prs ON prs.predictor_id = p.id
+                    LEFT JOIN predictor_runtime_state prs ON prs.predictor_id = p.id AND p.engine_type = 'ai'
                     WHERE p.enabled = 1 AND COALESCE(prs.auto_paused, 0) = 0
                 ) AS enabled_predictors,
                 (
                     SELECT COUNT(*)
                     FROM predictors p
-                    LEFT JOIN predictor_runtime_state prs ON prs.predictor_id = p.id
+                    LEFT JOIN predictor_runtime_state prs ON prs.predictor_id = p.id AND p.engine_type = 'ai'
                     WHERE p.enabled = 1 AND COALESCE(prs.auto_paused, 0) = 1
                 ) AS auto_paused_predictors,
                 (SELECT COUNT(*) FROM predictors WHERE share_level != 'stats_only') AS shared_predictors,
@@ -5089,6 +5102,8 @@ class Database:
             data.get('algorithm_key')
         )
         data['prediction_targets'] = normalize_prediction_targets(lottery_type, self._decode_json_list(data.get('prediction_targets')))
+        if data['engine_type'] == 'external':
+            data['prediction_targets'] = [target for target in data['prediction_targets'] if target != 'number']
         data['enabled'] = bool(data.get('enabled'))
         data['api_mode'] = data.get('api_mode') or 'auto'
         data['primary_metric'] = normalize_primary_metric(lottery_type, data.get('primary_metric'))
@@ -5191,7 +5206,8 @@ class Database:
     def _attach_predictor_runtime_state(self, predictor: Optional[dict]) -> Optional[dict]:
         if predictor is None:
             return None
-        runtime_state = self.get_predictor_runtime_state(predictor['id'])
+        runtime_state = (self.get_predictor_runtime_state(predictor['id']) if predictor['engine_type'] == 'ai'
+                         else self._default_predictor_runtime_state(predictor['id']))
         return {
             **predictor,
             **runtime_state
@@ -5201,7 +5217,9 @@ class Database:
         if not predictors:
             return []
 
-        state_map = self.get_predictor_runtime_state_map([item['id'] for item in predictors if item.get('id') is not None])
+        state_map = self.get_predictor_runtime_state_map([
+            item['id'] for item in predictors if item.get('engine_type') == 'ai'
+        ])
         enriched = []
         for predictor in predictors:
             runtime_state = state_map.get(int(predictor['id']), self._default_predictor_runtime_state(predictor['id']))
