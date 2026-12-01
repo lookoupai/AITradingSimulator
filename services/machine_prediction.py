@@ -9,6 +9,7 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
+from services import pc28_probability_models
 from services.algorithm_executor import predict_jingcai_with_user_algorithm
 from utils import jingcai_football as football_utils
 from utils.pc28 import derive_pc28_attributes
@@ -27,6 +28,12 @@ def predict_pc28(context: dict, predictor: dict) -> tuple[dict, str, str]:
         prediction, debug_payload = _predict_pc28_combo_markov_v1(context, predictor)
     elif algorithm_key == 'pc28_high_ev_combo_v1':
         prediction, debug_payload = _predict_pc28_high_ev_combo_v1(context, predictor)
+    elif algorithm_key == 'pc28_theoretical_baseline_v1':
+        prediction, debug_payload = pc28_probability_models.predict_theoretical_baseline(context)
+    elif algorithm_key == 'pc28_rule_combo_ev_v1':
+        prediction, debug_payload = pc28_probability_models.predict_rule_combo_ev(context, predictor)
+    elif algorithm_key in pc28_probability_models.BAYES_MODELS:
+        prediction, debug_payload = pc28_probability_models.predict_bayes(algorithm_key, context, predictor)
     else:
         raise ValueError(f'暂不支持的 PC28 机器算法: {algorithm_key}')
     algorithm_label = get_algorithm_label('pc28', 'machine', algorithm_key)

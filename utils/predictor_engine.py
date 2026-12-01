@@ -35,6 +35,26 @@ MACHINE_ALGORITHM_CATALOG = {
             'label': '高赔组合期望值 V1',
             'description': '按 OK游戏高赔常规结算的全量历史分布固定选择正期望组合，不依赖 AI 模型。'
         },
+        {
+            'key': 'pc28_theoretical_baseline_v1',
+            'label': '理论分布基线 V1',
+            'description': '按三球独立均匀的理论概率选单点，并列取较小和值，用于对照其他方案。'
+        },
+        {
+            'key': 'pc28_rule_combo_ev_v1',
+            'label': '按结算规则选方向 V1',
+            'description': '按所选盈亏规则的常规盘，以 1 单位比较四个组合的理论期望净收益，选择最高方向。'
+        },
+        {
+            'key': 'pc28_combo_bayes_v1',
+            'label': '贝叶斯组合概率 V1',
+            'description': '将窗口内的组合次数与 200 期理论先验合并，选概率最高的组合，并在组内选理论概率最高的和值。'
+        },
+        {
+            'key': 'pc28_digit_bayes_v1',
+            'label': '三球分位贝叶斯 V1',
+            'description': '分别平滑三个球位的数字频率，合成和值概率，选取最可能的和值。缺少三球样本时采用理论分布。'
+        },
     ),
     'jingcai_football': (
         {

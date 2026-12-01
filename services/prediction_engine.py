@@ -10,6 +10,7 @@ import config
 from ai_trader import AIPredictor
 from services import external_prediction_service
 from services import machine_prediction
+from services.pc28_probability_models import BAYES_MODELS
 from services.prediction_guard import AIPredictionError, PredictionGuardService
 from utils.pc28 import next_issue_no, normalize_target_list
 from utils.predictor_engine import uses_ai_engine
@@ -138,12 +139,16 @@ class PredictionEngine:
                         'predictions': [], 'skip_reason': 'pc28_trusted_draw_unavailable'}
 
             prediction_results = []
+            bayes_batch_cache = {}
             # 本地算法先落库，避免共识信号等待前面的 AI 网络请求或超时。
             for predictor in sorted(predictors, key=uses_ai_engine):
                 try:
+                    context = {**shared_context, 'recent_draws': shared_context['recent_draws'][:predictor['history_window']]}
+                    if predictor.get('engine_type') == 'machine' and predictor.get('algorithm_key') in BAYES_MODELS:
+                        context['_pc28_bayes_batch_cache'] = bayes_batch_cache
                     result = self._generate_prediction_locked(
                         predictor,
-                        {**shared_context, 'recent_draws': shared_context['recent_draws'][:predictor['history_window']]},
+                        context,
                         auto_mode=True
                     )
                     prediction_results.append({
