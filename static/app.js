@@ -159,28 +159,48 @@ const LOTTERY_UI_CONFIG = {
             },
             {
                 key: 'pc28_high_ev_combo_v1',
+                legacy: true,
                 label: '高赔组合期望值 V1',
                 description: '按 OK游戏高赔常规结算的全量历史分布固定选择正期望组合，不依赖 AI 模型。'
             },
             {
                 key: 'pc28_theoretical_baseline_v1',
+                legacy: true,
                 label: '理论分布基线 V1',
                 description: '按三球独立均匀的理论概率选单点，并列取较小和值，用于对照其他方案。'
             },
             {
                 key: 'pc28_rule_combo_ev_v1',
+                legacy: true,
                 label: '按结算规则选方向 V1',
                 description: '按所选盈亏规则的常规盘，以 1 单位比较四个组合的理论期望净收益，选择最高方向。'
             },
             {
                 key: 'pc28_combo_bayes_v1',
+                legacy: true,
                 label: '贝叶斯组合概率 V1',
                 description: '将窗口内的组合次数与 200 期理论先验合并，选概率最高的组合，并在组内选理论概率最高的和值。'
             },
             {
                 key: 'pc28_digit_bayes_v1',
+                legacy: true,
                 label: '三球分位贝叶斯 V1',
                 description: '分别平滑三个球位的数字频率，合成和值概率，选取最可能的和值。缺少三球样本时采用理论分布。'
+            },
+            {
+                key: 'pc28_recent_return_v2',
+                label: '近期组合返还 V2',
+                description: '按所选常规盘逐期结算最近 60 期，最近 20 期加倍，选择加权净返还最高的组合及组内高频和值。'
+            },
+            {
+                key: 'pc28_combo_bayes_v2',
+                label: '短窗组合贝叶斯 V2',
+                description: '以 4 期理论先验平滑近 20 期的组合频次，最近 5 期加倍，以组内加权频次选和值。'
+            },
+            {
+                key: 'pc28_position_trend_v2',
+                label: '分球位趋势 V2',
+                description: '统计近 20 期三球各位的数字，最近 5 期加倍，同分选最近出现的数字，三球相加得到和值。'
             }
         ],
         defaultPrimaryMetric: 'big_small',
@@ -739,7 +759,7 @@ class PredictionApp {
             return;
         }
 
-        const options = this.getMachineAlgorithmOptions(lotteryType);
+        const options = this.getMachineAlgorithmOptions(lotteryType).filter(item => !item.legacy || item.key === preferredValue);
         if (!options.length) {
             select.innerHTML = '<option value="">当前彩种暂无可用机器算法</option>';
             select.disabled = true;
@@ -3291,7 +3311,7 @@ class PredictionApp {
                 </div>
                 <div class="prediction-grid prediction-grid-compact">
                     ${this.renderCurrentPredictionCard('预测期号', prediction.issue_no || '--')}
-                    ${this.renderCurrentPredictionCard('预测号码', predictionSnapshot.numberText || '--')}
+                    ${this.renderCurrentPredictionCard('预测号码', prediction.prediction_sum_expression || predictionSnapshot.numberText || '--')}
                     ${this.renderCurrentPredictionCard('大/小', predictionSnapshot.bigSmall || '--')}
                     ${this.renderCurrentPredictionCard('单/双', predictionSnapshot.oddEven || '--')}
                     ${this.renderCurrentPredictionCard('组合结果', predictionSnapshot.combo || '--', predictionSnapshot.combo ? '组合结果固定为小双 / 小单 / 大双 / 大单' : '当前无可用组合标签')}
@@ -6958,7 +6978,7 @@ class PredictionApp {
         );
         return `
             <div class="result-stack">
-                <strong>${this.escapeHtml(snapshot.numberText || '--')}</strong>
+                <strong>${this.escapeHtml(prediction.prediction_sum_expression || snapshot.numberText || '--')}</strong>
                 <span class="result-meta-text">大/小：${this.escapeHtml(snapshot.bigSmall || '--')} · 单/双：${this.escapeHtml(snapshot.oddEven || '--')} · 组合结果：${this.escapeHtml(snapshot.combo || '--')}</span>
                 <span class="result-meta-text">双组：${this.escapeHtml(snapshot.pairTicket || '--')} · 杀组：${this.escapeHtml(snapshot.killGroup ? `杀${snapshot.killGroup}（下注 ${snapshot.killTicket}）` : '--')}</span>
             </div>

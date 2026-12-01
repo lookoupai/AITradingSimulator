@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import lru_cache
 from itertools import combinations_with_replacement, product
 
 from services.pc28_split_roll import parse_draw_payload, settle_leg
@@ -53,7 +54,7 @@ def _build_rule_scores(rule_id: str) -> dict:
 _RULE_SCORES = {rule: _build_rule_scores(rule) for rule in PC28_PROFIT_RULES}
 
 
-def _prediction(context: dict, number: int, confidence: float, summary: str) -> dict:
+def _prediction(context: dict, number: int, confidence: float | None, summary: str) -> dict:
     attrs = _ATTRIBUTES[number]
     return {
         'issue_no': context.get('next_issue_no'),
@@ -176,5 +177,102 @@ def predict_bayes(algorithm: str, context: dict, predictor: dict) -> tuple[dict,
         prediction, debug = BAYES_MODELS[algorithm](context, history[:window])
         debug.update(algorithm=algorithm, history_window=window, prior_strength=_PRIOR_DRAWS,
                      skipped_draws=window - debug['usable_draws'], prior_only=debug['usable_draws'] == 0)
+        cache[key] = prediction, debug
+    return cache[key]
+
+
+def _recent_combo_pick(context, draws, rule=None):
+    recent = 20 if rule else 5
+    sums = Counter()
+    scores = Counter()
+    used = 0
+    for index, draw in enumerate(draws):
+        number = draw.get('result_number')
+        if type(number) is not int or not 0 <= number <= 27:
+            continue
+        combo = _ATTRIBUTES[number]['combo']
+        weight = 2 if index < recent else 1
+        if rule:
+            triplet = _verified_triplet(draw)
+            if triplet is None:
+                continue
+            scores[combo] += weight * _unit_return(rule, triplet)
+        else:
+            scores[combo] += weight
+        sums[number] += weight
+        used += 1
+    if not used:
+        raise ValueError('近期返还策略缺少与和值相符的三球记录' if rule else '短窗组合策略缺少有效和值')
+
+    total = sum(sums.values())
+    if rule:
+        # 其余三个方向在该期返还为零。四组均按所有有效期的同一加权本金计算净收益。
+        net = {c: round(scores[c] / total - 1, 8) for c in COMBO_VALUES}
+        combo = max(net, key=net.get)
+        detail = {'settlement_rule': rule, 'odds_profile': DEFAULT_ODDS_PROFILE,
+                  'stake_amount': 1, 'weighted_net_per_unit': net}
+        summary = f'按常规盘逐期结算 {used} 期，最近 {recent} 期加倍，{combo}的加权单位净返还最高（{net[combo]:+.4f}）。'
+        confidence = None
+    else:
+        probabilities = {c: (scores[c] + 4 * _COMBO_COUNTS[c] / _TOTAL) / (total + 4) for c in COMBO_VALUES}
+        combo = max(probabilities, key=probabilities.get)
+        confidence = probabilities[combo]
+        detail = {'prior_strength': 4, 'combo_probabilities': probabilities, 'confidence_target': 'combo'}
+        summary = f'根据 {used} 期组合频次，最近 {recent} 期加倍，平滑后{combo}居首（{confidence:.1%}）。'
+    candidates = (n for n in range(28) if _ATTRIBUTES[n]['combo'] == combo)
+    number = max(candidates, key=lambda n: sums[n])
+    return _prediction(context, number, confidence, summary), dict(detail, usable_draws=used)
+
+
+def _verified_triplet(draw):
+    parsed = parse_draw_payload(draw.get('source_payload'))
+    if parsed and sum(parsed[0]) == draw.get('result_number'):
+        return parsed[0]
+    return None
+
+
+@lru_cache(maxsize=6000)
+def _unit_return(rule, triplet):
+    combo = _ATTRIBUTES[sum(triplet)]['combo']
+    return settle_leg(profit_rule_id=rule, metric='combo', value=combo,
+                      triplet=triplet, odds_profile=DEFAULT_ODDS_PROFILE)['return_ratio']
+
+
+def _position_trend(context, draws):
+    slots = [Counter(), Counter(), Counter()]
+    used = 0
+    for index, draw in enumerate(draws):
+        digits = _verified_triplet(draw)
+        if digits is None:
+            continue
+        weight = 2 if index < 5 else 1
+        for counts, digit in zip(slots, digits):
+            counts[digit] += weight
+        used += 1
+    if not used:
+        raise ValueError('分球位趋势缺少与和值相符的三球记录')
+    # 从新到旧插入，权重相同时 Counter 优先返回最近出现的数字。
+    selected = [counts.most_common(1)[0][0] for counts in slots]
+    number = sum(selected)
+    summary = f'近 {used} 期有效三球，最近 5 期加倍，各位首选为 {" + ".join(map(str, selected))} = {number}。'
+    return _prediction(context, number, None, summary), {'selected_digits': selected, 'usable_draws': used}
+
+
+DYNAMIC_WINDOWS = {'pc28_recent_return_v2': 60, 'pc28_combo_bayes_v2': 20, 'pc28_position_trend_v2': 20}
+
+
+def predict_dynamic(algorithm: str, context: dict, predictor: dict) -> tuple[dict, dict]:
+    limit = DYNAMIC_WINDOWS[algorithm]
+    window = min(limit, max(1, int(predictor.get('history_window') or limit)))
+    draws = (context.get('recent_draws') or [])[:window]
+    rule = (predictor.get('profit_rule_id') or DEFAULT_PROFIT_RULE_ID) if algorithm == 'pc28_recent_return_v2' else None
+    cache = context.get('_pc28_bayes_batch_cache', {})
+    key = (context.get('next_issue_no'), algorithm, len(draws), rule)
+    if key not in cache:
+        if algorithm == 'pc28_position_trend_v2':
+            prediction, debug = _position_trend(context, draws)
+        else:
+            prediction, debug = _recent_combo_pick(context, draws, rule)
+        debug.update(algorithm=algorithm, history_window=len(draws), skipped_draws=len(draws) - debug['usable_draws'])
         cache[key] = prediction, debug
     return cache[key]

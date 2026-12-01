@@ -10,7 +10,7 @@ import config
 from ai_trader import AIPredictor
 from services import external_prediction_service
 from services import machine_prediction
-from services.pc28_probability_models import BAYES_MODELS
+from services.pc28_probability_models import BAYES_MODELS, DYNAMIC_WINDOWS
 from services.prediction_guard import AIPredictionError, PredictionGuardService
 from utils.pc28 import next_issue_no, normalize_target_list
 from utils.predictor_engine import uses_ai_engine
@@ -144,7 +144,8 @@ class PredictionEngine:
             for predictor in sorted(predictors, key=uses_ai_engine):
                 try:
                     context = {**shared_context, 'recent_draws': shared_context['recent_draws'][:predictor['history_window']]}
-                    if predictor.get('engine_type') == 'machine' and predictor.get('algorithm_key') in BAYES_MODELS:
+                    algorithm = predictor.get('algorithm_key')
+                    if predictor.get('engine_type') == 'machine' and (algorithm in BAYES_MODELS or algorithm in DYNAMIC_WINDOWS):
                         context['_pc28_bayes_batch_cache'] = bayes_batch_cache
                     result = self._generate_prediction_locked(
                         predictor,

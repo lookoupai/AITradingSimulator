@@ -503,7 +503,7 @@ class PublicPredictorPage {
             <div class="hero-metric">
                 <span class="mini-label">最新公开预测</span>
                 <div class="badge-row">
-                    <span class="tag">${this.escapeHtml(currentSnapshot.numberText || '--')}</span>
+                    <span class="tag">${this.escapeHtml(currentPrediction?.prediction_sum_expression || currentSnapshot.numberText || '--')}</span>
                     <span class="tag">${this.escapeHtml(currentSnapshot.bigSmall || '--')}</span>
                     <span class="tag">${this.escapeHtml(currentSnapshot.oddEven || '--')}</span>
                     <span class="tag">${this.escapeHtml(currentSnapshot.combo || '--')}</span>
@@ -747,7 +747,7 @@ class PublicPredictorPage {
             <tr>
                 <td>${this.escapeHtml(item.issue_no || '--')}</td>
                 <td>${this.escapeHtml(this.statusLabel(item.status))}</td>
-                <td>${this.renderResultStack(item.prediction_number, item.prediction_big_small, item.prediction_odd_even, item.prediction_combo)}</td>
+                <td>${this.renderResultStack(item.prediction_number, item.prediction_big_small, item.prediction_odd_even, item.prediction_combo, item.status, item.prediction_sum_expression)}</td>
                 <td>${this.renderResultStack(item.actual_number, item.actual_big_small, item.actual_odd_even, item.actual_combo, item.status)}</td>
                 <td>${this.renderHitSummary(item)}</td>
                 <td>${this.formatPercent(item.confidence !== null && item.confidence !== undefined ? item.confidence * 100 : null)}</td>
@@ -760,7 +760,7 @@ class PublicPredictorPage {
                     <div class="detail-list">
                         <div class="detail-row"><span class="detail-label">期号</span><strong>${this.escapeHtml(item.issue_no || '--')}</strong></div>
                         <div class="detail-row"><span class="detail-label">状态</span><strong>${this.escapeHtml(this.statusLabel(item.status))}</strong></div>
-                        <div class="detail-row"><span class="detail-label">预测</span><div>${this.renderResultStack(item.prediction_number, item.prediction_big_small, item.prediction_odd_even, item.prediction_combo)}</div></div>
+                        <div class="detail-row"><span class="detail-label">预测</span><div>${this.renderResultStack(item.prediction_number, item.prediction_big_small, item.prediction_odd_even, item.prediction_combo, item.status, item.prediction_sum_expression)}</div></div>
                         <div class="detail-row"><span class="detail-label">开奖</span><div>${this.renderResultStack(item.actual_number, item.actual_big_small, item.actual_odd_even, item.actual_combo, item.status)}</div></div>
                         <div class="detail-row"><span class="detail-label">命中</span><div>${this.renderHitSummary(item)}</div></div>
                         <div class="detail-row"><span class="detail-label">置信度</span><strong>${this.formatPercent(item.confidence !== null && item.confidence !== undefined ? item.confidence * 100 : null)}</strong></div>
@@ -1300,7 +1300,7 @@ class PublicPredictorPage {
         return `${stat.hit_count}/${stat.sample_count} (${this.formatPercent(stat.hit_rate)})`;
     }
 
-    renderResultStack(number, bigSmall, oddEven, combo, status = 'settled') {
+    renderResultStack(number, bigSmall, oddEven, combo, status = 'settled', sumExpression = '') {
         const snapshot = this.buildPlaySnapshot(number, bigSmall, oddEven, combo);
         const hasVisibleContent = snapshot.numberText || snapshot.bigSmall || snapshot.oddEven || snapshot.combo;
 
@@ -1316,7 +1316,7 @@ class PublicPredictorPage {
 
         return `
             <div class="result-stack">
-                <strong>${this.escapeHtml(snapshot.numberText || '--')}</strong>
+                <strong>${this.escapeHtml(sumExpression || snapshot.numberText || '--')}</strong>
                 <span class="result-meta-text">大/小：${this.escapeHtml(snapshot.bigSmall || '--')} · 单/双：${this.escapeHtml(snapshot.oddEven || '--')} · 组合结果：${this.escapeHtml(snapshot.combo || '--')}</span>
                 <span class="result-meta-text">双组：${this.escapeHtml(snapshot.pairTicket || '--')} · 杀组：${this.escapeHtml(snapshot.killGroup ? `杀${snapshot.killGroup}（下注 ${snapshot.killTicket}）` : '--')}</span>
             </div>

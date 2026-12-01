@@ -991,6 +991,15 @@ def _serialize_prediction(prediction: dict, include_raw: bool = True) -> dict:
         'settled_at': utc_to_beijing(prediction['settled_at']) if prediction.get('settled_at') else None,
         'score_percentage': round(sum(effective_scores) / len(effective_scores) * 100, 2) if effective_scores else None
     }
+    if prediction.get('prompt_snapshot') == '机器算法：分球位趋势 V2':
+        try:
+            raw = json.loads(prediction.get('raw_response') or '{}')
+            digits = raw.get('selected_digits') if isinstance(raw, dict) else None
+        except (ValueError, TypeError):
+            digits = None
+        if (isinstance(digits, list) and len(digits) == 3 and all(type(d) is int and 0 <= d <= 9 for d in digits)
+                and sum(digits) == prediction.get('prediction_number')):
+            data['prediction_sum_expression'] = ' + '.join(map(str, digits)) + f' = {sum(digits)}'
     if not include_raw:
         data.pop('raw_response', None)
         data.pop('prompt_snapshot', None)

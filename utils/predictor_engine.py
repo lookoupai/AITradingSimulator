@@ -55,6 +55,21 @@ MACHINE_ALGORITHM_CATALOG = {
             'label': '三球分位贝叶斯 V1',
             'description': '分别平滑三个球位的数字频率，合成和值概率，选取最可能的和值。缺少三球样本时采用理论分布。'
         },
+        {
+            'key': 'pc28_recent_return_v2',
+            'label': '近期组合返还 V2',
+            'description': '按所选常规盘逐期结算最近 60 期，最近 20 期加倍，选择加权净返还最高的组合及组内高频和值。'
+        },
+        {
+            'key': 'pc28_combo_bayes_v2',
+            'label': '短窗组合贝叶斯 V2',
+            'description': '以 4 期理论先验平滑近 20 期的组合频次，最近 5 期加倍，以组内加权频次选和值。'
+        },
+        {
+            'key': 'pc28_position_trend_v2',
+            'label': '分球位趋势 V2',
+            'description': '统计近 20 期三球各位的数字，最近 5 期加倍，同分选最近出现的数字，三球相加得到和值。'
+        },
     ),
     'jingcai_football': (
         {

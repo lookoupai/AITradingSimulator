@@ -13,6 +13,37 @@ from utils.pc28 import COMBO_VALUES, derive_pc28_attributes
 
 
 class PC28ProbabilityTests(unittest.TestCase):
+    def test_dynamic_models_follow_recent_draws_and_validate_triplets(self):
+        bad = {'result_number': 8, 'source_payload': '{"number":"9+9+9"}'}
+        fresh = {'result_number': 9, 'source_payload': '{"number":"2+2+5"}'}
+        older = {'result_number': 20, 'source_payload': '{"number":"7+7+6"}'}
+        for key in ('pc28_recent_return_v2', 'pc28_combo_bayes_v2', 'pc28_position_trend_v2'):
+            cfg = {'engine_type': 'machine', 'algorithm_key': key, 'profit_rule_id': 'pc28_netdisk'}
+            for draw in (fresh, older):
+                result, raw, _ = predict_pc28({'recent_draws': [draw] * 65}, cfg)
+                self.assertEqual(result['prediction_number'], draw['result_number'])
+                debug = json.loads(raw)
+                self.assertEqual(debug['algorithm'], key)
+                self.assertEqual(debug['usable_draws'], 60 if key == 'pc28_recent_return_v2' else 20)
+            if key != 'pc28_combo_bayes_v2':
+                with self.assertRaisesRegex(ValueError, '三球'):
+                    predict_pc28({'recent_draws': [bad]}, cfg)
+        # Four recent rows (weight 2) and eight older rows (weight 1) are tied.
+        draws = [bad] + [fresh] * 4 + [older] * 8
+        result, raw, _ = predict_pc28({'recent_draws': draws}, {
+            'engine_type': 'machine', 'algorithm_key': 'pc28_position_trend_v2'})
+        self.assertEqual(json.loads(raw)['selected_digits'], [2, 2, 5])
+        self.assertEqual(result['prediction_number'], 9)
+
+    def test_recent_returns_use_active_rule_in_shared_batch(self):
+        draws = [{'result_number': 15, 'source_payload': '{"number":"5+5+5"}'}] * 3
+        ctx = {'recent_draws': draws, '_pc28_bayes_batch_cache': {}}
+        for rule, expected in [('pc28_high', 0.0), ('pc28_netdisk', 3.32)]:
+            pred, raw, _ = predict_pc28(ctx, {'engine_type':'machine', 'algorithm_key':'pc28_recent_return_v2',
+                                               'profit_rule_id': rule})
+            self.assertEqual(pred['prediction_number'], 15)
+            self.assertEqual(json.loads(raw)['weighted_net_per_unit']['大单'], expected)
+
     def test_combo_bayes_window_prior_and_direction(self):
         predictor = {'engine_type': 'machine', 'algorithm_key': 'pc28_combo_bayes_v1', 'history_window': 10}
         draws = [{'result_number': 15}] * 10 + [{'result_number': 13}] * 50
@@ -106,6 +137,9 @@ class PC28ProbabilityTests(unittest.TestCase):
                 ('pc28_rule_combo_ev_v1', 'pc28_netdisk', 14),
                 ('pc28_combo_bayes_v1', 'pc28_netdisk', 14),
                 ('pc28_digit_bayes_v1', 'pc28_netdisk', 13),
+                ('pc28_recent_return_v2', 'pc28_high', 17),
+                ('pc28_combo_bayes_v2', 'pc28_high', 17),
+                ('pc28_position_trend_v2', 'pc28_high', 17),
             ):
                 create = client.post('/api/predictors', json={
                     'name': key + rule, 'engine_type': 'machine', 'lottery_type': 'pc28',
@@ -115,12 +149,15 @@ class PC28ProbabilityTests(unittest.TestCase):
                 self.assertEqual(create.status_code, 200, create.get_json())
                 predictor = create.get_json()['predictor']
                 self.assertEqual(predictor['algorithm_key'], key)
-                with mock.patch.object(service, 'sync_recent_draws', return_value=[]), \
-                     mock.patch.object(engine, '_build_context', return_value={'next_issue_no': issue}):
+                draws = [{'result_number': 17, 'source_payload': '{"number":"8+7+2"}'}] if key.endswith('_v2') else []
+                with mock.patch.object(service, 'sync_recent_draws', return_value=draws), \
+                     mock.patch.object(engine, '_build_context', return_value={'next_issue_no': issue, 'recent_draws': draws}):
                     response = client.post(f"/api/predictors/{predictor['id']}/predict-now")
                 self.assertEqual(response.status_code, 200, response.get_json())
                 pending = response.get_json()['prediction']
                 self.assertEqual((pending['status'], pending['prediction_number']), ('pending', number))
+                if key == 'pc28_position_trend_v2':
+                    self.assertEqual(pending['prediction_sum_expression'], '8 + 7 + 2 = 17')
                 predictors.append((predictor['id'], number))
             harness.db.upsert_draws('pc28', [actual])
             with mock.patch.object(service, 'fetch_recent_draws', return_value=[actual]), \

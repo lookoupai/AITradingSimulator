@@ -34,6 +34,8 @@ def predict_pc28(context: dict, predictor: dict) -> tuple[dict, str, str]:
         prediction, debug_payload = pc28_probability_models.predict_rule_combo_ev(context, predictor)
     elif algorithm_key in pc28_probability_models.BAYES_MODELS:
         prediction, debug_payload = pc28_probability_models.predict_bayes(algorithm_key, context, predictor)
+    elif algorithm_key in pc28_probability_models.DYNAMIC_WINDOWS:
+        prediction, debug_payload = pc28_probability_models.predict_dynamic(algorithm_key, context, predictor)
     else:
         raise ValueError(f'暂不支持的 PC28 机器算法: {algorithm_key}')
     algorithm_label = get_algorithm_label('pc28', 'machine', algorithm_key)
