@@ -1,8 +1,13 @@
 """Inspect reclaimable SQLite space and optionally compact during a maintenance window."""
 import argparse
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from services.database_compaction import compaction_space
 
 
 def main():
@@ -12,14 +17,10 @@ def main():
     args = parser.parse_args()
     uri = args.database.resolve().as_uri() + ('?mode=rw' if args.apply else '?mode=ro')
     with closing(sqlite3.connect(uri, uri=True)) as conn:
-        page_size = conn.execute('PRAGMA page_size').fetchone()[0]
-        pages = conn.execute('PRAGMA page_count').fetchone()[0]
-        free_pages = conn.execute('PRAGMA freelist_count').fetchone()[0]
-        free_bytes = free_pages * page_size
-        fraction = free_pages / max(1, pages)
-        eligible = free_bytes >= 64 * 1024**2 and fraction >= 0.10
-        print(f'Free pages: {free_pages}/{pages} ({fraction:.1%}), {free_bytes / 1024**2:.1f} MiB; eligible={eligible}')
-        if args.apply and eligible:
+        space = compaction_space(conn)
+        print(f"Free pages: {space['free_pages']}/{space['pages']} ({space['free_fraction']:.1%}), "
+              f"{space['free_bytes'] / 1024**2:.1f} MiB; eligible={space['eligible']}")
+        if args.apply and space['eligible']:
             conn.execute('VACUUM')
             print('Compaction completed.')
 

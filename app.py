@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import requests
 from flask import Flask, jsonify, redirect, render_template, request, url_for, has_request_context
@@ -34,6 +34,7 @@ from services.jingcai_football_service import JingcaiFootballService
 from services.algorithm_backtester import backtest_jingcai_user_algorithm
 from services.algorithm_chat_service import generate_algorithm_draft
 from services import external_prediction_service
+from services.database_compaction import compaction_window, run_scheduled_compaction
 from services.external_sources import get_plugin as get_external_source_plugin
 from services.external_sources import list_plugins as list_external_source_plugins
 from services.consensus_analysis_service import (
@@ -96,7 +97,7 @@ from utils.predictor_engine import (
     resolve_execution_description,
     resolve_execution_label
 )
-from utils.timezone import get_current_beijing_time_str, get_current_utc_time_str, utc_to_beijing
+from utils.timezone import get_current_beijing_time, get_current_beijing_time_str, get_current_utc_time_str, utc_to_beijing
 from utils.logger import get_logger
 
 
@@ -216,6 +217,7 @@ def initialize_application():
         if config.AUTO_PREDICTION and not _scheduler_started:
             threading.Thread(target=pc28_prediction_loop, name='pc28-prediction', daemon=True).start()
             threading.Thread(target=jingcai_prediction_loop, name='jingcai-prediction', daemon=True).start()
+            threading.Thread(target=database_compaction_loop, name='sqlite-compaction', daemon=True).start()
             _scheduler_started = True
 
         if (
@@ -491,6 +493,25 @@ def external_source_loop():
                 )
             )
             _external_collector_stop_event.wait(30)
+
+
+def database_compaction_loop():
+    while config.AUTO_PREDICTION:
+        now = get_current_beijing_time()
+        start, end = compaction_window(now)
+        if start <= now < end:
+            try:
+                started = time.monotonic()
+                result = run_scheduled_compaction(db)
+                if result['status'] not in ('already_checked', 'outside_window'):
+                    _log_runtime_event('info', 'sqlite_compaction_checked', **result,
+                                       duration_ms=int((time.monotonic() - started) * 1000))
+            except Exception:
+                runtime_logger.exception('SQLite 定时整理失败')
+                time.sleep(60)
+                continue
+        next_start = start if now < start else start + timedelta(days=1)
+        time.sleep(max(1, (next_start - get_current_beijing_time()).total_seconds()))
 
 
 def pc28_prediction_loop():
@@ -1696,7 +1717,8 @@ def _build_admin_dashboard_data() -> dict:
             prediction_retention_months=config.PC28_PREDICTION_RETENTION_MONTHS,
         ).items()},
         'pc28_archive_maintenance_interval_seconds': config.PC28_ARCHIVE_MAINTENANCE_INTERVAL,
-        'pc28_archive_vacuum_mode': 'manual',
+        'pc28_archive_vacuum_mode': 'scheduled_window' if config.AUTO_PREDICTION else 'manual',
+        'pc28_archive_vacuum_window_beijing': '19:00–19:30',
         'pc28_archive_vacuum_interval_seconds': None,
         'owner_id': scheduler.get('owner_id') if scheduler else None,
         'heartbeat_at': utc_to_beijing(scheduler['heartbeat_at']) if scheduler and scheduler.get('heartbeat_at') else None,

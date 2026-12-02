@@ -160,7 +160,7 @@ PC28 历史数据默认采用“当月及前两个自然月保留预测明细，
 - `lottery_draws` 只清理未被老 `pending` 记录引用的开奖明细
 - 汇总统计会保留长期命中率、总预测数和历史最长连中/连错
 - 外部预测共享已采用的模型原文。首次启动新版会在单一事务内迁移旧快照，建议在维护窗口备份数据库并预留重建快照表的磁盘空间。
-- 清理释放的页可供后续写入复用。用 `python scripts/maintenance/compact_db.py /path/to/pc28_predictor.db` 查看可回收页，低峰期加 `--apply` 执行达到阈值的全库整理。
+- 自动预测开启时，独立线程每天北京时间 19:00 检查 SQLite 空闲页。服务在 19:00–19:30 期间启动可补检，多进程共享当天检查记录。可回收空间同时达到 64 MiB 和全库 10% 时执行 `VACUUM`；窗口结束时通过 SQLite 进度回调请求中断，错过窗口顺延至次日。手动查看空间可用 `python scripts/maintenance/compact_db.py /path/to/pc28_predictor.db`，加 `--apply` 可按相同空间门槛手动整理。
 
 Linux DO OAuth 仍然可用：
 
