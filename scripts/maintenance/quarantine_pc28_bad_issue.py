@@ -33,8 +33,11 @@ def _rows(conn, issue, target):
         raise ValueError('draw issue is not an out-of-sequence past draw relative to the trusted anchor')
     if int(target) <= anchor.issue + 1:
         raise ValueError('prediction target is not outside the current trusted issue window')
+    # Legacy databases predate the view that resolves shared prediction evidence.
+    has_view = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='prediction_records'").fetchone()
+    records = 'prediction_records' if has_view else 'predictions'
     predictions = conn.execute(
-        "SELECT * FROM predictions WHERE lottery_type='pc28' AND issue_no=? AND status='pending'",
+        f"SELECT * FROM {records} WHERE lottery_type='pc28' AND issue_no=? AND status='pending'",
         (target,),
     ).fetchall()
     return dict(draw_row), [dict(row) for row in predictions], anchor

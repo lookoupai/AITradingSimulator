@@ -250,6 +250,40 @@ def _log_runtime_event(level: str, event: str, **fields):
     getattr(runtime_logger, level)(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
 
+class _CycleLog:
+    """Each scheduler owns its summary of consecutive unchanged polls."""
+
+    def __init__(self):
+        self.state = None
+        self.last_logged = 0.0
+        self.repeats = 0
+        self.peak_ms = 0
+
+    def record(self, scheduler, result, slow_ms, duration_ms, *, state=(), **fields):
+        now = time.monotonic()
+        predictions = result.get('predictions') or []
+        outcomes = tuple((row.get('predictor_id'), row.get('issue_no'), row.get('status')) for row in predictions)
+        failed = sum(row.get('status') == 'failed' for row in predictions)
+        settled = int(result.get('settled_count') or 0)
+        skip_reason = result.get('skip_reason')
+        signature = (state, outcomes, skip_reason)
+        warning = bool(failed or skip_reason or duration_ms >= slow_ms)
+        if not warning and not settled and signature == self.state and now - self.last_logged < 300:
+            self.repeats += 1
+            self.peak_ms = max(self.peak_ms, duration_ms)
+            return
+        _log_runtime_event(
+            'warning' if warning else 'info', 'scheduler_cycle_completed',
+            scheduler_name=scheduler, owner_id=_scheduler_owner_id, total_duration_ms=duration_ms,
+            prediction_count=len(predictions), settled_count=settled, failed_count=failed, skip_reason=skip_reason,
+            previous_unchanged_cycles=self.repeats, previous_unchanged_max_ms=self.peak_ms, **fields,
+        )
+        self.state = signature
+        self.last_logged = now
+        self.repeats = 0
+        self.peak_ms = 0
+
+
 def _snapshot_pc28_draw_state() -> dict:
     if not pc28_service.trusted_execution_enabled:
         recent_draws = db.get_recent_draws('pc28', limit=2)
@@ -470,7 +504,7 @@ def pc28_prediction_loop():
     stale_after_seconds = max(config.PREDICTION_POLL_INTERVAL * 3, 60)
     last_cycle_at = 0.0
     last_retention_maintenance_at = 0.0
-    last_vacuum_at = 0.0
+    cycle_log = _CycleLog()
 
     while config.AUTO_PREDICTION:
         try:
@@ -484,36 +518,15 @@ def pc28_prediction_loop():
             if acquired:
                 db.heartbeat_scheduler(scheduler_name, _scheduler_owner_id)
                 now_monotonic = time.monotonic()
-                pc28_cycle_summary = {
-                    'ran': False,
-                    'duration_ms': 0,
-                    'settled_count': 0,
-                    'prediction_count': 0
-                }
-                settled_count = 0
-                prediction_count = 0
-
+                pc28_result = {}
+                pc28_duration_ms = 0
+                pc28_snapshot = {}
                 if now_monotonic - last_cycle_at >= max(config.PREDICTION_POLL_INTERVAL, 5):
                     pc28_started_at = time.monotonic()
                     pc28_result = lottery_runtime.run_pc28_cycle()
                     pc28_snapshot = _snapshot_pc28_draw_state()
-                    settled_count = int(pc28_result.get('settled_count') or 0)
-                    prediction_count = len(pc28_result.get('predictions') or [])
                     last_cycle_at = now_monotonic
-                    pc28_cycle_summary = {
-                        'ran': True,
-                        'duration_ms': int((time.monotonic() - pc28_started_at) * 1000),
-                        'settled_count': settled_count,
-                        'prediction_count': prediction_count,
-                        **pc28_snapshot
-                    }
-                    _log_runtime_event(
-                        'info',
-                        'pc28_cycle_completed',
-                        scheduler_name=scheduler_name,
-                        owner_id=_scheduler_owner_id,
-                        **pc28_cycle_summary
-                    )
+                    pc28_duration_ms = int((time.monotonic() - pc28_started_at) * 1000)
 
                 maintenance_interval = max(300, int(config.PC28_ARCHIVE_MAINTENANCE_INTERVAL))
                 if now_monotonic - last_retention_maintenance_at >= maintenance_interval:
@@ -533,38 +546,18 @@ def pc28_prediction_loop():
                         owner_id=_scheduler_owner_id,
                         deleted_prediction_rows=deleted_prediction_rows,
                         deleted_draw_rows=deleted_draw_rows,
+                        deleted_external_snapshots=maintenance_result.get('deleted_external_snapshots', 0),
                         prediction_retention_mode=maintenance_result.get('prediction_retention_mode'),
                         prediction_retention_months=maintenance_result.get('prediction_retention_months'),
                         prediction_cutoff_date=maintenance_result.get('prediction_cutoff_date'),
                         draw_cutoff_date=maintenance_result.get('draw_cutoff_date'),
                     )
-                    if deleted_prediction_rows or deleted_draw_rows:
-                        vacuum_interval = max(3600, int(config.PC28_ARCHIVE_VACUUM_INTERVAL))
-                        if now_monotonic - last_vacuum_at >= vacuum_interval:
-                            db.vacuum()
-                            last_vacuum_at = now_monotonic
-                            _log_runtime_event(
-                                'info',
-                                'pc28_retention_vacuum_completed',
-                                scheduler_name=scheduler_name,
-                                owner_id=_scheduler_owner_id
-                            )
-
                 db.heartbeat_scheduler(scheduler_name, _scheduler_owner_id)
                 total_duration_ms = int((time.monotonic() - loop_started_at) * 1000)
-                cycle_level = 'warning' if total_duration_ms >= config.PREDICTION_POLL_INTERVAL * 1000 else 'info'
-                _log_runtime_event(
-                    cycle_level,
-                    'scheduler_cycle_completed',
-                    scheduler_name=scheduler_name,
-                    owner_id=_scheduler_owner_id,
-                    settled_count=settled_count,
-                    prediction_count=prediction_count,
-                    total_duration_ms=total_duration_ms,
-                    pc28_ran=pc28_cycle_summary.get('ran'),
-                    pc28_duration_ms=pc28_cycle_summary.get('duration_ms'),
-                    pc28_latest_draw_issue_no=pc28_cycle_summary.get('latest_draw_issue_no'),
-                    pc28_next_issue_guess=pc28_cycle_summary.get('next_issue_guess')
+                cycle_log.record(
+                    scheduler_name, pc28_result, config.PREDICTION_POLL_INTERVAL * 1000, total_duration_ms,
+                    state=(pc28_snapshot.get('latest_draw_issue_no'), pc28_snapshot.get('next_issue_guess')),
+                    pc28_duration_ms=pc28_duration_ms, **pc28_snapshot,
                 )
             else:
                 log_level = 'warning' if lock_result.get('error') else 'debug'
@@ -639,6 +632,7 @@ def jingcai_prediction_loop():
     stale_after_seconds = JINGCAI_PREDICTION_STALE_AFTER_SECONDS
     last_cycle_at = 0.0
     last_jingcai_retention_maintenance_at = 0.0
+    cycle_log = _CycleLog()
 
     while config.AUTO_PREDICTION:
         try:
@@ -661,39 +655,16 @@ def jingcai_prediction_loop():
                 db.heartbeat_scheduler(scheduler_name, _scheduler_owner_id)
                 now_monotonic = time.monotonic()
                 jingcai_plan = jingcai_football_service.get_scheduler_plan(db)
-                jingcai_cycle_summary = {
-                    'ran': False,
-                    'duration_ms': 0,
-                    'settled_count': 0,
-                    'prediction_count': 0
-                }
-                settled_count = 0
-                prediction_count = 0
-
+                jingcai_result = {}
+                jingcai_duration_ms = 0
                 if now_monotonic - last_cycle_at >= max(int(jingcai_plan.get('interval_seconds') or 0), 5):
                     jingcai_started_at = time.monotonic()
                     jingcai_result = lottery_runtime.run_lottery_cycle(
                         'jingcai_football',
                         on_progress=_heartbeat_jingcai_scheduler
                     )
-                    settled_count = int(jingcai_result.get('settled_count') or 0)
-                    prediction_count = len(jingcai_result.get('predictions') or [])
                     last_cycle_at = now_monotonic
-                    jingcai_cycle_summary = {
-                        'ran': True,
-                        'duration_ms': int((time.monotonic() - jingcai_started_at) * 1000),
-                        'settled_count': settled_count,
-                        'prediction_count': prediction_count,
-                        'mode': jingcai_plan.get('mode'),
-                        'interval_seconds': int(jingcai_plan.get('interval_seconds') or 0)
-                    }
-                    _log_runtime_event(
-                        'info',
-                        'jingcai_cycle_completed',
-                        scheduler_name=scheduler_name,
-                        owner_id=_scheduler_owner_id,
-                        **jingcai_cycle_summary
-                    )
+                    jingcai_duration_ms = int((time.monotonic() - jingcai_started_at) * 1000)
 
                 maintenance_interval = max(300, int(config.PC28_ARCHIVE_MAINTENANCE_INTERVAL))
                 if now_monotonic - last_jingcai_retention_maintenance_at >= maintenance_interval:
@@ -726,18 +697,11 @@ def jingcai_prediction_loop():
 
                 db.heartbeat_scheduler(scheduler_name, _scheduler_owner_id)
                 total_duration_ms = int((time.monotonic() - loop_started_at) * 1000)
-                _log_runtime_event(
-                    'info',
-                    'scheduler_cycle_completed',
-                    scheduler_name=scheduler_name,
-                    owner_id=_scheduler_owner_id,
-                    settled_count=settled_count,
-                    prediction_count=prediction_count,
-                    total_duration_ms=total_duration_ms,
-                    jingcai_ran=jingcai_cycle_summary.get('ran'),
-                    jingcai_duration_ms=jingcai_cycle_summary.get('duration_ms'),
-                    jingcai_mode=jingcai_plan.get('mode'),
-                    jingcai_interval_seconds=int(jingcai_plan.get('interval_seconds') or 0)
+                interval = max(5, int(jingcai_plan.get('interval_seconds') or 0))
+                cycle_log.record(
+                    scheduler_name, jingcai_result, interval * 1000, total_duration_ms,
+                    state=(jingcai_plan.get('mode'), interval), jingcai_mode=jingcai_plan.get('mode'),
+                    jingcai_interval_seconds=interval, jingcai_duration_ms=jingcai_duration_ms,
                 )
             else:
                 log_level = 'warning' if lock_result.get('error') else 'debug'
@@ -1732,7 +1696,8 @@ def _build_admin_dashboard_data() -> dict:
             prediction_retention_months=config.PC28_PREDICTION_RETENTION_MONTHS,
         ).items()},
         'pc28_archive_maintenance_interval_seconds': config.PC28_ARCHIVE_MAINTENANCE_INTERVAL,
-        'pc28_archive_vacuum_interval_seconds': config.PC28_ARCHIVE_VACUUM_INTERVAL,
+        'pc28_archive_vacuum_mode': 'manual',
+        'pc28_archive_vacuum_interval_seconds': None,
         'owner_id': scheduler.get('owner_id') if scheduler else None,
         'heartbeat_at': utc_to_beijing(scheduler['heartbeat_at']) if scheduler and scheduler.get('heartbeat_at') else None,
         'seconds_since_heartbeat': None
@@ -2115,11 +2080,7 @@ def _build_public_predictor_rankings(sort_by: str = 'recent100', metric: str = '
         recent20 = metric_stats.get('recent_20') or {}
         recent100 = metric_stats.get('recent_100') or {}
         overall = metric_stats.get('overall') or {}
-        if normalized_lottery_type == 'jingcai_football':
-            streaks = (stats.get('metric_streaks') or {}).get(metric) or {}
-        else:
-            settled_rows = [row for row in db.get_recent_predictions(predictor['id'], limit=None) if row['status'] == 'settled']
-            streaks = db._build_streak_stats(settled_rows, metric)
+        streaks = (stats.get('metric_streaks') or {}).get(metric) or {}
         user = db.get_user_by_id(predictor['user_id'])
 
         ranked_items.append({

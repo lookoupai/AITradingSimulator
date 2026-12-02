@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
+from itertools import groupby
 from typing import Any, Optional
 
 import config
@@ -49,8 +51,11 @@ class Database:
         return conn
 
     def init_db(self):
-        conn = self.get_connection()
-        cursor = conn.cursor()
+        with closing(self.get_connection()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._initialize_schema(conn.cursor())
+
+    def _initialize_schema(self, cursor):
 
         cursor.execute(
             '''
@@ -696,29 +701,7 @@ class Database:
             '''
         )
 
-        cursor.execute(
-            '''
-            CREATE TABLE IF NOT EXISTS external_predictions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                batch_id INTEGER NOT NULL,
-                source_id INTEGER NOT NULL,
-                model_key TEXT NOT NULL,
-                lottery_type TEXT NOT NULL DEFAULT 'pc28',
-                issue_no TEXT NOT NULL,
-                upstream_published_at TEXT,
-                fetched_at TEXT NOT NULL,
-                prediction_big_small TEXT,
-                prediction_odd_even TEXT,
-                prediction_combo TEXT,
-                confidence REAL,
-                model_payload TEXT NOT NULL DEFAULT '{}',
-                fingerprint TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(source_id, model_key, issue_no, fingerprint),
-                FOREIGN KEY (batch_id) REFERENCES external_prediction_batches(id)
-            )
-            '''
-        )
+        self._initialize_external_snapshots(cursor)
 
         cursor.execute(
             '''
@@ -793,6 +776,8 @@ class Database:
             cursor.execute("ALTER TABLE predictions ADD COLUMN external_fetched_at TEXT")
         except Exception:
             pass
+
+        self._link_external_prediction_history(cursor)
 
         try:
             cursor.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
@@ -933,8 +918,75 @@ class Database:
             '''
         )
 
-        conn.commit()
-        conn.close()
+    @staticmethod
+    def _initialize_external_snapshots(cursor):
+        columns = cursor.execute('PRAGMA table_info(external_predictions)').fetchall()
+        legacy = any(col['name'] == 'batch_id' and col['notnull'] for col in columns)
+        if legacy:
+            cursor.execute('ALTER TABLE external_predictions RENAME TO external_predictions_legacy')
+        cursor.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS external_predictions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER,
+                source_id INTEGER NOT NULL,
+                model_key TEXT NOT NULL,
+                lottery_type TEXT NOT NULL DEFAULT 'pc28',
+                issue_no TEXT NOT NULL,
+                upstream_published_at TEXT,
+                fetched_at TEXT NOT NULL,
+                prediction_big_small TEXT,
+                prediction_odd_even TEXT,
+                prediction_combo TEXT,
+                confidence REAL,
+                model_payload TEXT NOT NULL DEFAULT '{}',
+                fingerprint TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(source_id, model_key, issue_no, fingerprint),
+                FOREIGN KEY (batch_id) REFERENCES external_prediction_batches(id) ON DELETE SET NULL
+            )
+            '''
+        )
+
+        if legacy:
+            names = [col['name'] for col in columns]
+            projection = ', '.join('b.id' if name == 'batch_id' else f'e."{name}"' for name in names)
+            targets = ', '.join(f'"{name}"' for name in names)
+            cursor.execute(f"""
+                INSERT INTO external_predictions ({targets})
+                SELECT {projection} FROM external_predictions_legacy e
+                LEFT JOIN external_prediction_batches b ON b.id = e.batch_id
+            """)
+            cursor.execute("""UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE(
+                (SELECT seq FROM sqlite_sequence WHERE name='external_predictions_legacy'), 0))
+                WHERE name='external_predictions'""")
+            cursor.execute('DROP TABLE external_predictions_legacy')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_external_snapshot_batch ON external_predictions(batch_id)')
+
+    @staticmethod
+    def _link_external_prediction_history(cursor):
+        columns = [row['name'] for row in cursor.execute('PRAGMA table_info(predictions)')]
+        if 'external_snapshot_id' not in columns:
+            cursor.execute('ALTER TABLE predictions ADD COLUMN external_snapshot_id INTEGER REFERENCES external_predictions(id)')
+            # Keep unmatched evidence inline. Identical text from a different fetch is a different observation.
+            cursor.execute("""
+                UPDATE predictions AS p SET external_snapshot_id = (
+                    SELECT MIN(e.id) FROM external_predictions e
+                    WHERE e.source_id = p.external_source_id AND e.model_key = p.external_model_key
+                      AND e.issue_no = p.issue_no AND e.fetched_at = p.external_fetched_at
+                      AND e.model_payload = p.raw_response HAVING COUNT(*) = 1
+                )
+                WHERE p.external_source_id IS NOT NULL AND p.raw_response IS NOT NULL
+            """)
+            cursor.execute('UPDATE predictions SET raw_response = NULL WHERE external_snapshot_id IS NOT NULL')
+        cursor.execute("""CREATE INDEX IF NOT EXISTS idx_predictions_external_snapshot
+                          ON predictions(external_snapshot_id) WHERE external_snapshot_id IS NOT NULL""")
+        # Existing detail, export and settlement callers see the original prediction row shape.
+        fields = ', '.join('COALESCE(p.raw_response, e.model_payload) AS raw_response'
+                           if name == 'raw_response' else f'p."{name}"'
+                           for name in columns if name != 'external_snapshot_id')
+        cursor.execute(f"""CREATE VIEW IF NOT EXISTS prediction_records AS
+            SELECT {fields} FROM predictions p LEFT JOIN external_predictions e ON e.id = p.external_snapshot_id""")
 
     # ============ Predictor Management ============
 
@@ -1952,6 +2004,13 @@ class Database:
                 cursor, prediction_cutoff_date, preserve_target_month=bool(prediction_retention_months),
             )
             draw_result = self._archive_pc28_draws_before_date(cursor, draw_cutoff_date)
+            # Adopted evidence follows the prediction retention boundary. Linked rows (including pending) survive.
+            cursor.execute("""
+                DELETE FROM external_predictions
+                WHERE fetched_at < datetime(?, '-8 hours')
+                  AND NOT EXISTS (SELECT 1 FROM predictions p WHERE p.external_snapshot_id = external_predictions.id)
+            """, (prediction_cutoff_date,))
+            result['deleted_external_snapshots'] = cursor.rowcount
             conn.commit()
             result.update(prediction_result)
             result.update(draw_result)
@@ -2171,13 +2230,6 @@ class Database:
                     summary.get('latest_run_key')
                 )
             )
-
-    def vacuum(self):
-        conn = self.get_connection()
-        try:
-            conn.execute('VACUUM')
-        finally:
-            conn.close()
 
     def _archive_pc28_predictions_before_date(
         self, cursor, cutoff_date: str, *, preserve_target_month: bool = False,
@@ -3309,8 +3361,21 @@ class Database:
             ''')
 
     def upsert_prediction(self, payload: dict):
-        conn = self.get_connection()
-        cursor = conn.cursor()
+        with closing(self.get_connection()) as conn, conn:
+            cursor = conn.cursor()
+            snapshot_id = None
+            if payload.get('external_source_id') and payload.get('raw_response') is not None:
+                conn.execute('BEGIN IMMEDIATE')
+                snapshot_id = cursor.execute("""
+                    SELECT MIN(id) FROM external_predictions WHERE source_id=? AND model_key=?
+                      AND issue_no=? AND fetched_at=? AND model_payload=? HAVING COUNT(*)=1
+                """, (payload['external_source_id'], payload.get('external_model_key'), payload['issue_no'],
+                      payload.get('external_fetched_at'), payload['raw_response'])).fetchone()
+                snapshot_id = snapshot_id[0] if snapshot_id else None
+            self._write_prediction(cursor, payload, snapshot_id)
+
+    @staticmethod
+    def _write_prediction(cursor, payload, snapshot_id):
         cursor.execute(
             '''
             INSERT INTO predictions (
@@ -3320,9 +3385,9 @@ class Database:
                 prompt_snapshot, status, error_message, actual_number,
                 actual_big_small, actual_odd_even, actual_combo, hit_number,
                 hit_big_small, hit_odd_even, hit_combo, settled_at,
-                external_source_id, external_model_key, external_fetched_at
+                external_source_id, external_model_key, external_fetched_at, external_snapshot_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(predictor_id, issue_no) DO UPDATE SET
                 requested_targets = excluded.requested_targets,
                 prediction_number = excluded.prediction_number,
@@ -3332,6 +3397,7 @@ class Database:
                 confidence = excluded.confidence,
                 reasoning_summary = excluded.reasoning_summary,
                 raw_response = excluded.raw_response,
+                external_snapshot_id = excluded.external_snapshot_id,
                 prompt_snapshot = excluded.prompt_snapshot,
                 status = excluded.status,
                 error_message = excluded.error_message,
@@ -3364,7 +3430,7 @@ class Database:
                 payload.get('prediction_combo'),
                 payload.get('confidence'),
                 payload.get('reasoning_summary'),
-                payload.get('raw_response'),
+                None if snapshot_id is not None else payload.get('raw_response'),
                 payload.get('prompt_snapshot'),
                 payload.get('status', 'pending'),
                 payload.get('error_message'),
@@ -3379,18 +3445,17 @@ class Database:
                 payload.get('settled_at'),
                 payload.get('external_source_id'),
                 payload.get('external_model_key') or '',
-                payload.get('external_fetched_at')
+                payload.get('external_fetched_at'),
+                snapshot_id
             )
         )
-        conn.commit()
-        conn.close()
 
     def get_prediction_by_issue(self, predictor_id: int, issue_no: str) -> Optional[dict]:
         conn = self.get_connection()
         cursor = conn.cursor()
         cursor.execute(
             '''
-            SELECT * FROM predictions
+            SELECT * FROM prediction_records
             WHERE predictor_id = ? AND issue_no = ?
             LIMIT 1
             ''',
@@ -3405,7 +3470,7 @@ class Database:
         cursor = conn.cursor()
         cursor.execute(
             '''
-            SELECT * FROM predictions
+            SELECT * FROM prediction_records
             WHERE predictor_id = ?
             ORDER BY CAST(issue_no AS INTEGER) DESC
             LIMIT 1
@@ -3439,7 +3504,7 @@ class Database:
         if limit is None:
             cursor.execute(
                 '''
-                SELECT * FROM predictions
+                SELECT * FROM prediction_records
                 WHERE predictor_id = ?
                 ORDER BY CAST(issue_no AS INTEGER) DESC
                 ''',
@@ -3448,7 +3513,7 @@ class Database:
         else:
             cursor.execute(
                 '''
-                SELECT * FROM predictions
+                SELECT * FROM prediction_records
                 WHERE predictor_id = ?
                 ORDER BY CAST(issue_no AS INTEGER) DESC
                 LIMIT ?
@@ -3461,26 +3526,32 @@ class Database:
         return [self._prepare_prediction(row) for row in rows]
 
     def get_recent_prediction_metric_samples(self, predictor_id: int, metric_key: str, limit: int = 100) -> list[dict]:
-        rows = self.get_recent_predictions(predictor_id, limit=None)
+        sample_limit = max(1, int(limit or 100))
         samples = []
-        for row in rows:
-            if row.get('status') != 'settled':
-                continue
-            hit_value = self._extract_metric_hit(row, metric_key)
-            if hit_value is None:
-                continue
-            samples.append({
-                'prediction_id': row.get('id'),
-                'predictor_id': row.get('predictor_id'),
-                'issue_no': row.get('issue_no'),
-                'metric_key': metric_key,
-                'hit': int(hit_value),
-                'settled_at': row.get('settled_at'),
-                'created_at': row.get('created_at'),
-                'updated_at': row.get('updated_at')
-            })
-            if len(samples) >= max(1, int(limit or 100)):
-                break
+        with closing(self.get_connection()) as conn:
+            rows = conn.execute("""
+                SELECT id, predictor_id, issue_no, settled_at, created_at, updated_at,
+                       prediction_combo, actual_combo, hit_number, hit_big_small, hit_odd_even, hit_combo
+                FROM predictions WHERE predictor_id=? AND status='settled'
+                ORDER BY CAST(issue_no AS INTEGER) DESC
+            """, (predictor_id,))
+            for record in rows:
+                row = dict(record)
+                hit_value = self._extract_metric_hit(row, metric_key)
+                if hit_value is None:
+                    continue
+                samples.append({
+                    'prediction_id': row.get('id'),
+                    'predictor_id': row.get('predictor_id'),
+                    'issue_no': row.get('issue_no'),
+                    'metric_key': metric_key,
+                    'hit': int(hit_value),
+                    'settled_at': row.get('settled_at'),
+                    'created_at': row.get('created_at'),
+                    'updated_at': row.get('updated_at')
+                })
+                if len(samples) >= sample_limit:
+                    break
         return samples
 
     def count_predictions(self, predictor_id: int) -> int:
@@ -3504,7 +3575,7 @@ class Database:
         cursor.execute(
             '''
             SELECT p.*
-            FROM predictions p
+            FROM prediction_records p
             JOIN predictors r ON r.id = p.predictor_id
             WHERE p.lottery_type = ? AND p.status = 'pending'
             ORDER BY CAST(p.issue_no AS INTEGER) ASC
@@ -3567,7 +3638,12 @@ class Database:
         if lottery_type == 'jingcai_football':
             return self._build_football_predictor_stats(predictor)
 
-        rows = self.get_recent_predictions(predictor_id, limit=None)
+        with closing(self.get_connection()) as conn:
+            rows = [dict(row) for row in conn.execute("""
+                SELECT issue_no, status, prediction_combo, actual_combo,
+                       hit_number, hit_big_small, hit_odd_even, hit_combo
+                FROM predictions WHERE predictor_id=? ORDER BY CAST(issue_no AS INTEGER) DESC
+            """, (predictor_id,))]
         settled_rows = [row for row in rows if row['status'] == 'settled']
         latest_settled = settled_rows[0] if settled_rows else None
         archived_summary = self.get_pc28_prediction_archive_summary(predictor_id)
@@ -5451,6 +5527,12 @@ class Database:
     def delete_external_source(self, source_id: int):
         conn = self.get_connection()
         cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE predictions SET raw_response = (
+                SELECT model_payload FROM external_predictions WHERE id = predictions.external_snapshot_id
+            ), external_snapshot_id = NULL
+            WHERE external_snapshot_id IN (SELECT id FROM external_predictions WHERE source_id = ?)
+        """, (source_id,))
         cursor.execute('DELETE FROM external_predictions WHERE source_id = ?', (source_id,))
         cursor.execute('DELETE FROM external_prediction_batches WHERE source_id = ?', (source_id,))
         cursor.execute('DELETE FROM external_models WHERE source_id = ?', (source_id,))
@@ -5632,10 +5714,22 @@ class Database:
         conn.close()
         return dict(row) if row else None
 
-    def insert_external_prediction(self, payload: dict) -> int | None:
-        """已采用快照；同 (source, model, issue, fingerprint) 幂等。返回行 id（已存在时返回既有 id）。"""
-        conn = self.get_connection()
-        cursor = conn.cursor()
+    def adopt_external_snapshot(self, snapshot: dict, prediction: dict) -> str:
+        with closing(self.get_connection()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            cursor = conn.cursor()
+            if cursor.execute('SELECT 1 FROM predictions WHERE predictor_id=? AND issue_no=?',
+                              (prediction['predictor_id'], prediction['issue_no'])).fetchone():
+                return 'exists'
+            if not cursor.execute('SELECT 1 FROM external_prediction_batches WHERE id=? AND source_id=?',
+                                  (snapshot['batch_id'], snapshot['source_id'])).fetchone():
+                return 'waiting'
+            snapshot_id = self._insert_external_prediction(cursor, snapshot)
+            self._write_prediction(cursor, prediction, snapshot_id)
+            return 'created'
+
+    @staticmethod
+    def _insert_external_prediction(cursor, payload: dict) -> int:
         cursor.execute(
             '''
             SELECT id FROM external_predictions
@@ -5645,7 +5739,6 @@ class Database:
         )
         existing = cursor.fetchone()
         if existing:
-            conn.close()
             return int(existing['id'])
         cursor.execute(
             '''
@@ -5672,10 +5765,7 @@ class Database:
                 payload['fingerprint']
             )
         )
-        row_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
-        return row_id
+        return cursor.lastrowid
 
     def get_external_prediction(self, source_id: int, model_key: str, issue_no: str) -> dict | None:
         """该 (来源, 模型, 期号) 已采用的首个有效版本快照。"""
@@ -5739,6 +5829,10 @@ class Database:
     def cleanup_external_batches_before(self, cutoff_iso: str) -> int:
         conn = self.get_connection()
         cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE external_predictions SET batch_id=NULL
+            WHERE batch_id IN (SELECT id FROM external_prediction_batches WHERE fetched_at < ?)
+        """, (cutoff_iso,))
         cursor.execute('DELETE FROM external_prediction_batches WHERE fetched_at < ?', (cutoff_iso,))
         deleted = cursor.rowcount
         conn.commit()
@@ -5952,8 +6046,17 @@ class Database:
 
     def _build_sequence_summary_from_outcomes(self, outcomes: list[int]) -> dict:
         summary = self._empty_sequence_summary()
-        for outcome in outcomes:
-            summary = self._merge_sequence_summaries(summary, self._sequence_summary_from_outcome(int(outcome)))
+        for hit, run in groupby(outcomes, key=lambda value: int(bool(int(value)))):
+            length = sum(1 for _ in run)
+            if summary['sample_count'] == 0:
+                summary['first_outcome'] = hit
+                summary['first_streak_len'] = length
+            summary['sample_count'] += length
+            summary['hit_count'] += hit * length
+            summary['last_outcome'] = hit
+            summary['last_streak_len'] = length
+            longest = 'max_hit_streak' if hit else 'max_miss_streak'
+            summary[longest] = max(summary[longest], length)
         return summary
 
     def _merge_sequence_summaries(self, newer: Optional[dict], older: Optional[dict]) -> dict:

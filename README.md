@@ -142,7 +142,6 @@ PC28_PREDICTION_RETENTION_MONTHS=3
 PC28_PREDICTION_RETENTION_DAYS=60
 PC28_DRAW_RETENTION_DAYS=365
 PC28_ARCHIVE_MAINTENANCE_INTERVAL=21600
-PC28_ARCHIVE_VACUUM_INTERVAL=86400
 JINGCAI_REQUEST_TIMEOUT=15
 JINGCAI_DETAIL_CACHE_SECONDS=21600
 JINGCAI_IDLE_INTERVAL=1800
@@ -155,12 +154,13 @@ JINGCAI_HISTORY_BACKFILL_LOOKBACK_DAYS=7
 JINGCAI_HISTORY_BACKFILL_INCLUDE_DETAILS=True
 ```
 
-PC28 历史数据默认采用“近 60 天保留完整明细，超期按方案+日期汇总后清理”的策略：
+PC28 历史数据默认采用“当月及前两个自然月保留预测明细，超期按方案+日期汇总后清理”的策略：
 
 - `predictions` 只清理 `settled` / `failed` / `expired` 的老记录，`pending` 不会被误删
 - `lottery_draws` 只清理未被老 `pending` 记录引用的开奖明细
 - 汇总统计会保留长期命中率、总预测数和历史最长连中/连错
-- 定时清理后会按配置周期执行 `VACUUM` 回收 SQLite 文件空间
+- 外部预测共享已采用的模型原文。首次启动新版会在单一事务内迁移旧快照，建议在维护窗口备份数据库并预留重建快照表的磁盘空间。
+- 清理释放的页可供后续写入复用。用 `python scripts/maintenance/compact_db.py /path/to/pc28_predictor.db` 查看可回收页，低峰期加 `--apply` 执行达到阈值的全库整理。
 
 Linux DO OAuth 仍然可用：
 

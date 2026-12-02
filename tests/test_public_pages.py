@@ -6,6 +6,23 @@ from tests.support import create_predictor, fresh_app_harness
 
 
 class PublicPagesTests(unittest.TestCase):
+    def test_ranking_uses_archived_streak_without_reading_prediction_payloads(self):
+        from unittest.mock import patch
+        from contextlib import closing
+        with fresh_app_harness() as harness:
+            client, uid = harness.make_client()
+            db = harness.db
+            pid = create_predictor(harness, uid, 'pc28')
+            for issue in ('101', '102', '103'):
+                db.upsert_prediction({'predictor_id': pid, 'issue_no': issue, 'status': 'settled', 'hit_big_small': 1})
+            with closing(db.get_connection()) as conn, conn:
+                conn.execute("UPDATE predictions SET created_at='2000-01-01' WHERE issue_no!='103'")
+            db.run_pc28_data_retention_maintenance(60, 365)
+            with patch.object(db, 'get_recent_predictions', side_effect=AssertionError('full history read')):
+                item = client.get('/api/public/predictors?metric=big_small').get_json()['items'][0]
+            self.assertEqual(item['historical_max_hit_streak'], 3)
+            self.assertEqual(item['settled_predictions'], 3)
+
     def test_index_and_public_lottery_pages_render_independent_entry_points(self):
         with fresh_app_harness() as harness:
             client = harness.app.test_client()

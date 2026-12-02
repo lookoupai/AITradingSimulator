@@ -240,6 +240,27 @@ class ExternalAdoptionTests(unittest.TestCase):
         payload = json.loads(snapshot['model_payload'])
         self.assertEqual(payload['model_type'], 'quantum')
 
+    def test_shared_evidence_survives_batch_expiry_settlement_and_source_deletion(self):
+        from contextlib import closing
+        db = self.harness.db
+        predictors = [self._make_predictor(), self._make_predictor(targets=('odd_even',))]
+        for predictor in predictors:
+            self.harness.module.external_prediction_service.adopt_prediction_for_predictor(db, predictor, self.target_issue)
+        evidence = db.get_external_prediction(self.source['id'], 'quantum', self.target_issue)
+        raw = evidence['model_payload']
+        db.cleanup_external_batches_before('9999-01-01')
+        self.assertIsNone(db.get_external_prediction(self.source['id'], 'quantum', self.target_issue)['batch_id'])
+        for predictor in predictors:
+            prediction = db.get_prediction_by_issue(predictor['id'], self.target_issue)
+            self.assertEqual(prediction['raw_response'], raw)
+            db.upsert_prediction({**prediction, 'status': 'settled'})
+        with closing(db.get_connection()) as conn:
+            refs = list(conn.execute('SELECT raw_response, external_snapshot_id FROM predictions'))
+            self.assertEqual([tuple(row) for row in refs], [(None, evidence['id'])] * 2)
+        db.delete_external_source(self.source['id'])
+        for predictor in predictors:
+            self.assertEqual(db.get_latest_prediction(predictor['id'])['raw_response'], raw)
+
     def test_adopt_respects_target_subset(self):
         predictor = self._make_predictor(targets=('odd_even',))
         result = self.harness.module.external_prediction_service.adopt_prediction_for_predictor(

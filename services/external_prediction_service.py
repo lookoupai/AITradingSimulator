@@ -265,7 +265,7 @@ def adopt_prediction_for_predictor(db, predictor: dict, next_issue_no_value: str
         return {'status': 'skipped', 'issue_no': issue_no, 'reason': '方案目标与模型提供目标无交集'}
 
     fingerprint = str(model_snapshot.get('fingerprint') or batch.get('fingerprint') or '')
-    db.insert_external_prediction({
+    snapshot_record = {
         'batch_id': batch['id'],
         'source_id': source_id,
         'model_key': model_key,
@@ -279,7 +279,7 @@ def adopt_prediction_for_predictor(db, predictor: dict, next_issue_no_value: str
         'confidence': model_snapshot.get('confidence'),
         'model_payload': json.dumps(model_snapshot.get('raw') or {}, ensure_ascii=False),
         'fingerprint': fingerprint
-    })
+    }
 
     source_name = str(source.get('name') or '').strip() or '外部来源'
     model_name = str(model.get('display_name') or model_key).strip()
@@ -293,15 +293,14 @@ def adopt_prediction_for_predictor(db, predictor: dict, next_issue_no_value: str
         'prediction_combo': targets.get('combo') if 'combo' in requested_targets else None,
         'confidence': model_snapshot.get('confidence'),
         'reasoning_summary': f'外部来源 {source_name}·{model_name}（期号 {issue_no}）',
-        'raw_response': json.dumps(model_snapshot.get('raw') or {}, ensure_ascii=False),
         'prompt_snapshot': None,
         'status': 'pending',
         'external_source_id': source_id,
         'external_model_key': model_key,
         'external_fetched_at': model_snapshot.get('fetched_at') or batch.get('fetched_at')
     }
-    db.upsert_prediction(payload)
-    return {'status': 'created', 'issue_no': issue_no}
+    status = db.adopt_external_snapshot(snapshot_record, payload)
+    return {'status': status, 'issue_no': issue_no}
 
 
 def prepare_external_settlement_payload(db, prediction: dict, draw: dict) -> dict | None:

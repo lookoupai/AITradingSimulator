@@ -107,6 +107,18 @@ class CalendarMaintenanceTests(unittest.TestCase):
 
 
 class CalendarApplicationTests(unittest.TestCase):
+    def test_cycle_log_summarizes_repeats_and_always_reports_slow_or_failed_cycles(self):
+        with fresh_app_harness() as harness:
+            module = harness.module
+            log = module._CycleLog()
+            with patch.object(module, '_log_runtime_event') as emit, patch.object(module.time, 'monotonic', side_effect=[0, 10, 300, 301, 302]):
+                for duration in (40, 50, 60, 1200):
+                    log.record('test', {}, 1000, duration)
+                log.record('test', {'predictions': [{'status': 'failed'}]}, 1000, 1)
+            self.assertEqual([call.args[0] for call in emit.call_args_list], ['info', 'info', 'warning', 'warning'])
+            summary = emit.call_args_list[1].kwargs
+            self.assertEqual((summary['previous_unchanged_cycles'], summary['previous_unchanged_max_ms']), (1, 50))
+
     def test_scheduler_and_admin_use_configured_calendar_policy(self):
         with fresh_app_harness() as harness:
             module = harness.module
