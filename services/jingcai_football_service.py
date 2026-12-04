@@ -12,6 +12,7 @@ import requests
 from ai_trader import AIPredictor
 import config
 from services import machine_prediction
+from services.consensus_evidence import market_snapshot
 from services.prediction_guard import AIPredictionError, PredictionGuardService
 from utils import jingcai_football as football_utils
 from utils.jingcai_sources import (
@@ -623,6 +624,8 @@ class JingcaiFootballService:
             predictor.get('history_window') or 40
         )
         enriched_matches = self.enrich_matches_for_prediction(db, target_matches)
+        enriched_matches = [{**match, 'prediction_market_snapshot': market_snapshot(match)}
+                            for match in enriched_matches]
         user_algorithm_execution_log = None
         if uses_ai_engine(predictor):
             predictor_client = AIPredictor(
@@ -2131,6 +2134,10 @@ class JingcaiFootballService:
                 'title': match.get('event_name') or '',
                 'requested_targets': requested_targets,
                 'prediction_payload': prediction_payload,
+                'market_snapshot': {
+                    **(match.get('prediction_market_snapshot') or market_snapshot(match)),
+                    'prediction_at': datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'),
+                } if status == 'pending' else {},
                 'actual_payload': {},
                 'hit_payload': {},
                 'confidence': football_utils.clamp_confidence(raw_item.get('confidence')),
@@ -2235,12 +2242,18 @@ class JingcaiFootballService:
             })
         return summaries
 
-    def _build_actual_payload(self, match: dict, requested_targets: list[str]) -> dict:
+    def _build_actual_payload(self, match: dict, requested_targets: list[str], market_snapshot: dict | None = None) -> dict:
         payload = {}
         if 'spf' in requested_targets:
             payload['spf'] = match.get('actual_spf')
         if 'rqspf' in requested_targets:
             payload['rqspf'] = match.get('actual_rqspf')
+            snapshot = market_snapshot or {}
+            if snapshot.get('version') == 1:
+                handicap = (snapshot.get('rqspf') or {}).get('handicap')
+                score = re.fullmatch(r'\s*(\d+)\s*[:：-]\s*(\d+)\s*', match.get('score_text') or '')
+                if score and handicap is not None:
+                    payload['rqspf'] = football_utils.derive_rqspf_result(score[1], score[2], handicap)
         payload['score_text'] = match.get('score_text') or ''
         payload['home_team'] = match.get('home_team') or ''
         payload['away_team'] = match.get('away_team') or ''
@@ -2604,7 +2617,7 @@ class JingcaiFootballService:
             if not match or not match.get('settled'):
                 continue
 
-            actual_payload = self._build_actual_payload(match, item.get('requested_targets') or [])
+            actual_payload = self._build_actual_payload(match, item.get('requested_targets') or [], item.get('market_snapshot'))
             hit_payload = self._build_hit_payload(
                 prediction_payload=item.get('prediction_payload') or {},
                 actual_payload=actual_payload,

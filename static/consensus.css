@@ -1,5 +1,23 @@
 /* 共识分析页面专用样式 */
 
+.evidence-note { margin: 12px 0; color: var(--muted, #626d7a); line-height: 1.65; }
+.evidence-caption { display: block; margin-top: 5px; color: var(--muted, #626d7a); font-size: 12px; line-height: 1.6; font-weight: 400; }
+.similarity-detail { margin-top: 14px; }
+.similarity-detail summary { cursor: pointer; padding: 8px 0; }
+.similarity-detail li { margin: 6px 0; color: var(--muted, #626d7a); }
+#consensusValidation .data-table { min-width: 700px; }
+#consensusRecorded .data-table { min-width: 640px; }
+#consensusValidation .data-table td,
+#consensusRecorded .data-table td { padding-top: 12px; padding-bottom: 12px; }
+body[data-page="consensus"] .btn { white-space: nowrap; }
+@media (max-width: 600px) {
+    body[data-page="consensus"] .panel-header { flex-wrap: wrap; gap: 12px; }
+    body[data-page="consensus"] .panel-header > div:first-child { flex: 1 1 220px; }
+    body[data-page="consensus"] .header-actions { display: flex; flex-wrap: wrap; }
+    body[data-page="consensus"] .panel-actions { flex-wrap: wrap; }
+    #consensusValidateBtn { flex-shrink: 0; }
+}
+
 /* ============= 新手指南 ============= */
 .intro-panel {
     background: linear-gradient(135deg, rgba(108, 156, 255, 0.06), rgba(102, 192, 144, 0.04));

@@ -502,6 +502,7 @@ class Database:
                 prediction_payload TEXT NOT NULL DEFAULT '{}',
                 actual_payload TEXT NOT NULL DEFAULT '{}',
                 hit_payload TEXT NOT NULL DEFAULT '{}',
+                market_snapshot_json TEXT NOT NULL DEFAULT '{}',
                 confidence REAL,
                 reasoning_summary TEXT,
                 raw_response TEXT,
@@ -776,6 +777,25 @@ class Database:
             cursor.execute("ALTER TABLE predictions ADD COLUMN external_fetched_at TEXT")
         except Exception:
             pass
+
+        item_columns = {row[1] for row in cursor.execute('PRAGMA table_info(prediction_items)')}
+        if 'market_snapshot_json' not in item_columns:
+            cursor.execute("ALTER TABLE prediction_items ADD COLUMN market_snapshot_json TEXT NOT NULL DEFAULT '{}'")
+        cursor.execute('''CREATE TABLE IF NOT EXISTS consensus_forecasts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lottery_type TEXT NOT NULL,
+            pool_key TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            field TEXT NOT NULL,
+            method TEXT NOT NULL,
+            decision_at TEXT NOT NULL,
+            deadline_at TEXT NOT NULL,
+            value TEXT,
+            baseline_probability REAL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            UNIQUE(lottery_type, pool_key, event_key, field, method)
+        )''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_consensus_forecasts_pool ON consensus_forecasts(pool_key, decision_at)')
 
         self._link_external_prediction_history(cursor)
 
@@ -3164,9 +3184,9 @@ class Database:
                 run_id, predictor_id, lottery_type, run_key, event_key, item_order,
                 issue_no, title, requested_targets, prediction_payload, actual_payload,
                 hit_payload, confidence, reasoning_summary, raw_response, status,
-                error_message, retry_count, last_retry_at, last_retry_error, settled_at
+                error_message, retry_count, last_retry_at, last_retry_error, settled_at, market_snapshot_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(run_id, event_key) DO UPDATE SET
                 item_order = excluded.item_order,
                 issue_no = excluded.issue_no,
@@ -3184,6 +3204,11 @@ class Database:
                 last_retry_at = excluded.last_retry_at,
                 last_retry_error = excluded.last_retry_error,
                 settled_at = excluded.settled_at,
+                market_snapshot_json = CASE
+                    WHEN excluded.status IN ('settled', 'expired') AND prediction_items.market_snapshot_json != '{}'
+                        THEN prediction_items.market_snapshot_json
+                    WHEN excluded.market_snapshot_json != '{}' THEN excluded.market_snapshot_json
+                    ELSE prediction_items.market_snapshot_json END,
                 updated_at = CURRENT_TIMESTAMP
             ''',
             [
@@ -3208,7 +3233,8 @@ class Database:
                     int(item.get('retry_count') or 0),
                     item.get('last_retry_at'),
                     item.get('last_retry_error'),
-                    item.get('settled_at')
+                    item.get('settled_at'),
+                    json.dumps(item.get('market_snapshot') or {}, ensure_ascii=False),
                 )
                 for item in items
             ]
@@ -5436,6 +5462,7 @@ class Database:
         data['prediction_payload'] = self._decode_json_object(data.get('prediction_payload'))
         data['actual_payload'] = self._decode_json_object(data.get('actual_payload'))
         data['hit_payload'] = self._decode_json_object(data.get('hit_payload'))
+        data['market_snapshot'] = self._decode_json_object(data.pop('market_snapshot_json', None))
         data['retry_count'] = int(data.get('retry_count') or 0)
         if not data.get('raw_response') and data.get('run_raw_response'):
             data['raw_response'] = data.get('run_raw_response')

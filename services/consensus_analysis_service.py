@@ -22,27 +22,19 @@ from typing import Any, Iterable
 from lotteries.registry import get_lottery_definition, normalize_lottery_type
 from utils import jingcai_football as football_utils
 from services.pc28_history_cache import history_cache_for
+from services.consensus_evidence import (
+    EVIDENCE_VERSION, Evidence, MIN_SAMPLES, baseline_probability, choose_vote,
+    predictor_similarity, unique_predictions, same_market,
+)
 
 
 # 未指定时间或期号窗口时的保护上限。
 # 已指定窗口的查询必须返回窗口内的全部行，否则多方案数据会被按行截断。
 HISTORICAL_QUERY_LIMIT = 20000
 
-# 历史命中率被认为"可靠"的最小样本量。
-# 低于此值时今日推荐里的命中率仅作参考，不参与排序加权。
-MIN_RELIABLE_SAMPLE = 20
-
-# 用于"加权共识"特征：当方案样本量低于此阈值时不计权重（视为中性 0）
+# Legacy imports retained for rule-service callers; actual evidence thresholds are per lottery.
 MIN_SAMPLE_FOR_WEIGHT = 30
-# 三选一随机命中率基准（spf / rqspf 都是胜平负三分类）
 RANDOM_BASELINE_RATE = 33.33
-
-# 低命中排除信号阈值。这里使用“比赛场次”而不是方案命中样本数。
-LOW_HIT_MIN_SAMPLE = 10
-LOW_HIT_MEDIUM_SAMPLE = 20
-LOW_HIT_HIGH_SAMPLE = 30
-LOW_HIT_STRONG_RATE = 20.0
-LOW_HIT_WEAK_RATE = 25.0
 LOW_HIT_MAX_COMBO_SIZE = 3
 
 SPF_ODDS_SEGMENTS = (
@@ -130,6 +122,9 @@ def build_consensus_analysis(
         settled_items = _attach_jingcai_market_context(db, settled_items)
         pending_items = _attach_jingcai_market_context(db, pending_items)
 
+    settled_items = unique_predictions(settled_items)
+    pending_items = unique_predictions(pending_items)
+
     # 4. 各方案自身命中率
     per_predictor = _build_per_predictor_stats(settled_items, predictors_pool, fields)
 
@@ -147,6 +142,7 @@ def build_consensus_analysis(
 
     # 5. 按比赛重新组织：{(run_key, event_key): [item, item, ...]}
     matches = _group_by_match(settled_items)
+    similarities = predictor_similarity(matches, fields)
 
     # 6. 共识数 vs 命中率
     consensus_by_count = _build_consensus_by_count(matches, fields)
@@ -176,13 +172,16 @@ def build_consensus_analysis(
         low_hit_signals=low_hit_signals,
         predictors_pool=predictors_pool,
         fields=fields,
-        predictor_weights=predictor_weights
+        predictor_weights=predictor_weights,
+        historical_matches=matches,
+        similarities=similarities,
     )
 
     # 8b. 按期号归集各字段已投票方案，供执行导出的“全池到齐”门槛判定
     pending_voters_by_issue = _build_pending_voters_by_issue(pending_items, fields)
 
     return {
+        'evidence_version': EVIDENCE_VERSION,
         'lottery_type': normalized,
         'lottery_label': definition.label,
         'fields': fields,
@@ -203,6 +202,11 @@ def build_consensus_analysis(
         'pending_item_count': len(pending_items),
         'archive_used': bool(archive_per_predictor),
         'per_predictor': per_predictor,
+        'predictor_similarity': similarities,
+        'market_snapshot_coverage': {
+            'available': sum(bool(item.get('market_snapshot')) for item in settled_items),
+            'total': len(settled_items),
+        } if normalized == 'jingcai_football' else None,
         'per_predictor_segments': per_predictor_segments,
         'consensus_by_count': consensus_by_count,
         'pair_combinations': pair_combinations,
@@ -217,6 +221,7 @@ def build_consensus_analysis(
 
 def _empty_analysis(lottery_type: str, fields: list[dict], window: int | None) -> dict:
     return {
+        'evidence_version': EVIDENCE_VERSION,
         'lottery_type': lottery_type,
         'lottery_label': get_lottery_definition(lottery_type).label,
         'fields': fields,
@@ -227,6 +232,7 @@ def _empty_analysis(lottery_type: str, fields: list[dict], window: int | None) -
         'pending_item_count': 0,
         'archive_used': False,
         'per_predictor': [],
+        'predictor_similarity': {f['key']: [] for f in fields},
         'per_predictor_segments': {f['key']: [] for f in fields},
         'consensus_by_count': {f['key']: [] for f in fields},
         'pair_combinations': {f['key']: [] for f in fields},
@@ -348,7 +354,7 @@ def _fetch_prediction_items(
         sql = f"""
             SELECT id, predictor_id, lottery_type, run_key, event_key,
                    issue_no, title, prediction_payload, actual_payload,
-                   hit_payload, status, created_at, settled_at
+                   hit_payload, status, created_at, settled_at, market_snapshot_json
             FROM prediction_items
             WHERE lottery_type = ? AND predictor_id IN ({placeholders})
         """
@@ -364,7 +370,9 @@ def _fetch_prediction_items(
             sql += " AND created_at >= ?"
             params.append(cutoff)
 
-        sql += f" ORDER BY created_at DESC LIMIT {HISTORICAL_QUERY_LIMIT}"
+        sql += " ORDER BY created_at DESC, id DESC"
+        if time_window_days is None:
+            sql += f" LIMIT {HISTORICAL_QUERY_LIMIT}"
 
         cursor.execute(sql, params)
         rows = cursor.fetchall()
@@ -385,6 +393,10 @@ def _fetch_prediction_items(
             actual_payload = json.loads(row['actual_payload'] or '{}')
         except (TypeError, ValueError):
             actual_payload = {}
+        try:
+            snapshot = json.loads(row['market_snapshot_json'] or '{}')
+        except (TypeError, ValueError):
+            snapshot = {}
 
         items.append({
             'id': row['id'],
@@ -399,7 +411,8 @@ def _fetch_prediction_items(
             'settled_at': row['settled_at'],
             'prediction': prediction_payload,
             'hit': hit_payload,
-            'actual': actual_payload
+            'actual': actual_payload,
+            'market_snapshot': snapshot if isinstance(snapshot, dict) else {},
         })
     return items
 
@@ -424,13 +437,17 @@ def _attach_jingcai_market_context(db, items: list[dict]) -> list[dict]:
         event_key = str(item.get('event_key') or '').strip()
         event = event_map.get(event_key) or fallback_event_map.get(event_key) or {}
         meta_payload = event.get('meta_payload') or {}
+        snapshot = item.get('market_snapshot') or {}
+        item['market_snapshot_source'] = 'prediction' if snapshot.get('version') == 1 else 'missing'
         item['market_context'] = {
-            'spf_odds': meta_payload.get('spf_odds') or {},
-            'rqspf': meta_payload.get('rqspf') or {},
+            'spf_odds': snapshot.get('spf_odds') or {},
+            'rqspf': snapshot.get('rqspf') or {},
             'league': event.get('league') or '',
             'home_team': event.get('home_team') or '',
             'away_team': event.get('away_team') or ''
         }
+        item['event_time'] = snapshot.get('event_time') or event.get('event_time') or ''
+        item['event_status'] = event.get('status') or ''
     return items
 
 
@@ -589,8 +606,9 @@ def _fetch_pc28_predictions_as_items(
 
 def _group_by_match(items: list[dict]) -> dict[tuple, list[dict]]:
     grouped: dict[tuple, list[dict]] = defaultdict(list)
-    for item in items:
-        key = (item.get('run_key') or '', item.get('event_key') or '')
+    for item in unique_predictions(items):
+        # event_key is globally unique for football, issue_no for PC28.
+        key = ('', item.get('event_key') or '')
         grouped[key].append(item)
     return grouped
 
@@ -700,10 +718,14 @@ def _build_rqspf_segment(market_context: dict, pred_val: str | None) -> dict:
         'away_win': '负',
         'unknown': '未知语义'
     }.get(semantic_key, '未知语义')
+    price = football_utils.parse_float((rqspf.get('odds') or {}).get(pred_val))
+    band = next((key for key, low, high, _label in SPF_ODDS_SEGMENTS
+                 if price is not None and price >= low and (high is None or price < high)), 'unknown')
+    band_label = next((label for key, _low, _high, label in SPF_ODDS_SEGMENTS if key == band), '赔率缺失')
 
     return {
-        'key': f'rqspf:{direction}:{semantic_key}',
-        'label': f'{direction_label}/{semantic_label}',
+        'key': f'rqspf:{handicap:+d}:{semantic_key}:{band}',
+        'label': f'{direction_label}{abs(handicap)}球/{semantic_label}/{band_label}',
         'direction': direction,
         'direction_label': direction_label,
         'semantic': semantic_key,
@@ -738,41 +760,23 @@ def _build_per_predictor_stats(
     fields: list[dict]
 ) -> list[dict]:
     """对每个方案，按字段分别统计 (有效预测数, 命中数, 命中率)。"""
-    accum: dict[int, dict[str, dict]] = defaultdict(
-        lambda: {f['key']: {'total': 0, 'hit': 0} for f in fields}
-    )
-    for item in items:
-        pid = item['predictor_id']
-        prediction = item.get('prediction') or {}
-        hits = item.get('hit') or {}
+    accum = defaultdict(lambda: {f['key']: Evidence() for f in fields})
+    lottery = next((item.get('lottery_type') for item in items if item.get('lottery_type')), 'jingcai_football')
+    for item in unique_predictions(items):
         for field in fields:
-            fkey = field['key']
-            pred_val = prediction.get(fkey)
-            hit_val = hits.get(fkey)
-            # 跳过未预测/无法判定的
-            if pred_val in (None, '', 'null'):
+            key = field['key']
+            if (item.get('prediction') or {}).get(key) in (None, '', 'null'):
                 continue
-            if hit_val is None:
-                continue
-            accum[pid][fkey]['total'] += 1
-            accum[pid][fkey]['hit'] += int(bool(hit_val))
+            accum[item['predictor_id']][key].observe(item, key)
 
     result = []
     for predictor in predictors_pool:
         pid = predictor['id']
-        per_field = {}
-        for field in fields:
-            stat = accum.get(pid, {}).get(field['key'], {'total': 0, 'hit': 0})
-            per_field[field['key']] = {
-                'total': stat['total'],
-                'hit': stat['hit'],
-                'rate': _safe_rate(stat['hit'], stat['total'])
-            }
         result.append({
             'predictor_id': pid,
             'predictor_name': predictor.get('name') or f"方案#{pid}",
             'engine_type': predictor.get('engine_type') or 'ai',
-            'metrics': per_field
+            'metrics': {f['key']: accum[pid][f['key']].summary(lottery, comparisons=len(predictors_pool)) for f in fields},
         })
     # 按 spf 命中率倒序，只是默认排序，前端可以再排
     primary_field = fields[0]['key'] if fields else None
@@ -795,7 +799,7 @@ def _build_per_predictor_segment_stats(
 
     for field in fields:
         fkey = field['key']
-        stats: dict[tuple, dict] = defaultdict(lambda: {'total': 0, 'hit': 0})
+        stats = defaultdict(Evidence)
         for item in items:
             pred_val = (item.get('prediction') or {}).get(fkey)
             hit_val = (item.get('hit') or {}).get(fkey)
@@ -808,8 +812,7 @@ def _build_per_predictor_segment_stats(
 
             pid = int(item['predictor_id'])
             key = (pid, pred_val, segment['key'], segment['label'])
-            stats[key]['total'] += 1
-            stats[key]['hit'] += int(bool(hit_val))
+            stats[key].observe(item, fkey)
 
         rows = []
         for (pid, pred_val, segment_key, segment_label), stat in stats.items():
@@ -819,9 +822,7 @@ def _build_per_predictor_segment_stats(
                 'value': pred_val,
                 'market_segment': segment_key,
                 'market_segment_label': segment_label,
-                'total': stat['total'],
-                'hit': stat['hit'],
-                'rate': _safe_rate(stat['hit'], stat['total'])
+                **stat.summary('jingcai_football', comparisons=len(stats))
             })
         rows.sort(key=lambda x: (
             str(x.get('market_segment_label') or ''),
@@ -839,41 +840,14 @@ def _compute_predictor_weights(
     fields: list[dict],
     lottery_type: str = 'jingcai_football'
 ) -> dict[int, dict[str, float]]:
-    """
-    给每个方案在每个字段上算一个"质量权重"。
-
-    定义：weight = (历史命中率 - 随机基准) / 100
-    随机基准按彩种和字段查表：
-      - 竞彩足球 spf/rqspf → 33.33（三选一）
-      - PC28 combo → 25（四选一）
-
-    每个彩种的最小样本量阈值不同（PC28 方案区分度小，需更多样本）。
-    样本不足或 rate 缺失时 weight = 0（中性）。
-
-    返回 {predictor_id: {field_key: float}}。
-    """
-    definition = get_lottery_definition(lottery_type)
-    min_sample = int(definition.consensus_min_sample_for_weight or MIN_SAMPLE_FOR_WEIGHT)
-
-    out: dict[int, dict[str, float]] = {}
-    for entry in per_predictor or []:
-        pid = entry.get('predictor_id')
-        if pid is None:
-            continue
-        per_field: dict[str, float] = {}
-        metrics = entry.get('metrics') or {}
-        for field in fields:
-            fkey = field['key']
-            baseline = definition.baseline_for(fkey)
-            metric = metrics.get(fkey) or {}
-            rate = metric.get('rate')
-            total = int(metric.get('total') or 0)
-            if rate is None or total < min_sample:
-                per_field[fkey] = 0.0
-            else:
-                per_field[fkey] = round((float(rate) - baseline) / 100.0, 4)
-        out[int(pid)] = per_field
-    return out
+    """Use shrunk excess over the value/market baseline; missing baseline has zero weight."""
+    return {
+        int(entry['predictor_id']): {
+            field['key']: float(((entry.get('metrics') or {}).get(field['key']) or {}).get('quality_weight') or 0)
+            for field in fields
+        }
+        for entry in per_predictor or [] if entry.get('predictor_id') is not None
+    }
 
 
 def _build_consensus_by_count(
@@ -886,99 +860,80 @@ def _build_consensus_by_count(
       - 对该值的所有支持方案的命中数累计到 (n_agree, value) 分组
     输出按字段分组的列表。
     """
-    output: dict[str, list[dict]] = {}
+    output = {}
     for field in fields:
         fkey = field['key']
-        bucket: dict[tuple, dict] = defaultdict(
-            lambda: {'total': 0, 'hit': 0, 'match_total': 0, 'match_hit': 0}
-        )
+        bucket = defaultdict(Evidence)
+        prediction_counts = defaultdict(int)
+        lottery = 'pc28' if fkey in ('big_small', 'odd_even', 'combo') else 'jingcai_football'
         for items in matches.values():
-            value_supporters: dict[str, dict[int, dict]] = defaultdict(dict)
+            supporters = defaultdict(dict)
             for item in items:
-                pred_val = (item.get('prediction') or {}).get(fkey)
-                hit_val = (item.get('hit') or {}).get(fkey)
-                if pred_val in (None, '', 'null') or hit_val is None:
+                value = (item.get('prediction') or {}).get(fkey)
+                if value in (None, '', 'null') or (item.get('hit') or {}).get(fkey) is None:
                     continue
-                # 按 predictor_id 去重：同一方案同一比赛只计一次
-                pid = item.get('predictor_id')
-                if pid is not None:
-                    value_supporters[pred_val][pid] = item
-            for pred_val, pid_map in value_supporters.items():
-                supporters = list(pid_map.values())
-                n_agree = len(supporters)
-                if n_agree < 1:
+                supporters[value][int(item['predictor_id'])] = item
+            for value, by_pid in supporters.items():
+                if not same_market(by_pid.values(), fkey):
                     continue
-                segment = _build_market_segment(supporters[0], fkey, pred_val)
-                segment_items = tuple(_iter_all_and_specific_segments(segment))
-                match_hit = int(bool((supporters[0].get('hit') or {}).get(fkey)))
-                for segment_key, segment_label in segment_items:
-                    bucket[(n_agree, pred_val, segment_key, segment_label)]['match_total'] += 1
-                    bucket[(n_agree, pred_val, segment_key, segment_label)]['match_hit'] += match_hit
-                for sup in supporters:
-                    hit_val = (sup.get('hit') or {}).get(fkey)
-                    for segment_key, segment_label in segment_items:
-                        bucket[(n_agree, pred_val, segment_key, segment_label)]['total'] += 1
-                        bucket[(n_agree, pred_val, segment_key, segment_label)]['hit'] += int(bool(hit_val))
-
+                representative = max(by_pid.values(), key=lambda item: str(item.get('created_at') or ''))
+                segment = _build_market_segment(representative, fkey, value)
+                for segment_key, segment_label in _iter_all_and_specific_segments(segment):
+                    key = (len(by_pid), value, segment_key, segment_label)
+                    bucket[key].observe(representative, fkey)
+                    prediction_counts[key] += len(by_pid)
         rows = []
-        for (n_agree, pred_val, segment_key, segment_label), stat in bucket.items():
+        for key, stat in bucket.items():
+            n, value, segment_key, segment_label = key
+            summary = stat.summary(lottery, comparisons=len(bucket))
             rows.append({
-                'agree_count': n_agree,
-                'value': pred_val,
-                'market_segment': segment_key,
-                'market_segment_label': segment_label,
-                'total': stat['total'],
-                'hit': stat['hit'],
-                'rate': _safe_rate(stat['hit'], stat['total']),
-                'match_total': stat['match_total'],
-                'match_hit': stat['match_hit'],
-                'match_rate': _safe_rate(stat['match_hit'], stat['match_total'])
+                **summary, 'agree_count': n, 'value': value,
+                'market_segment': segment_key, 'market_segment_label': segment_label,
+                'match_total': summary['total'], 'match_hit': summary['hit'], 'match_rate': summary['rate'],
+                'prediction_total': prediction_counts[key],
             })
-        rows.sort(key=lambda x: (x['agree_count'], x['value']))
+        rows.sort(key=lambda row: (row['agree_count'], row['value'], row['market_segment']))
         output[fkey] = rows
     return output
 
 
-def _build_pair_combinations(
-    matches: dict[tuple, list[dict]],
-    predictor_ids: list[int],
-    fields: list[dict]
-) -> dict[str, list[dict]]:
-    """对每对方案，统计他们预测一致时的命中率（合并两人的命中样本）。"""
-    output: dict[str, list[dict]] = {}
-    sorted_pids = sorted(predictor_ids)
+def _build_pair_combinations(matches: dict, predictor_ids: list[int], fields: list[dict]) -> dict:
+    output = {}
+    allowed = set(predictor_ids)
     for field in fields:
         fkey = field['key']
-        pair_stats: dict[tuple, dict] = defaultdict(lambda: {'total': 0, 'hit': 0})
+        lottery = 'pc28' if fkey in ('big_small', 'odd_even', 'combo') else 'jingcai_football'
+        stats = defaultdict(Evidence)
+        by_value = defaultdict(lambda: defaultdict(Evidence))
+        shared = defaultdict(lambda: [0, 0])
         for items in matches.values():
-            preds_by_pid: dict[int, dict] = {}
-            for item in items:
-                pred_val = (item.get('prediction') or {}).get(fkey)
-                hit_val = (item.get('hit') or {}).get(fkey)
-                if pred_val in (None, '', 'null') or hit_val is None:
+            preds = {int(item['predictor_id']): item for item in items
+                     if item['predictor_id'] in allowed
+                     and (item.get('prediction') or {}).get(fkey) not in (None, '', 'null')
+                     and (item.get('hit') or {}).get(fkey) is not None}
+            for pair in combinations(sorted(preds), 2):
+                left, right = (preds[pid] for pid in pair)
+                if not same_market((left, right), fkey):
                     continue
-                preds_by_pid[item['predictor_id']] = item
-            for p1, p2 in combinations(sorted_pids, 2):
-                if p1 not in preds_by_pid or p2 not in preds_by_pid:
+                v = left['prediction'][fkey]
+                shared[pair][0] += 1
+                if v != right['prediction'][fkey]:
                     continue
-                v1 = preds_by_pid[p1]['prediction'][fkey]
-                v2 = preds_by_pid[p2]['prediction'][fkey]
-                if v1 != v2:
-                    continue
-                # 两个方案预测一致：同一比赛同一预测值，命中结果相同，只计 1 次比赛样本
-                h = preds_by_pid[p1]['hit'].get(fkey)
-                pair_stats[(p1, p2)]['total'] += 1
-                pair_stats[(p1, p2)]['hit'] += int(bool(h))
-
+                shared[pair][1] += 1
+                representative = max((left, right), key=lambda item: str(item.get('created_at') or ''))
+                stats[pair].observe(representative, fkey)
+                by_value[pair][v].observe(representative, fkey)
         rows = []
-        for (p1, p2), stat in pair_stats.items():
+        for pair, stat in stats.items():
+            summary = stat.summary(lottery, comparisons=len(stats))
             rows.append({
-                'pair': [p1, p2],
-                'total': stat['total'],
-                'hit': stat['hit'],
-                'rate': _safe_rate(stat['hit'], stat['total'])
+                'pair': list(pair), **summary,
+                'shared_sample': shared[pair][0],
+                'agreement_rate': round(100 * shared[pair][1] / shared[pair][0], 2),
+                'by_value': {value: counter.summary(lottery, comparisons=max(1, len(stats) * len(by_value[pair])))
+                             for value, counter in by_value[pair].items()},
             })
-        rows.sort(key=lambda x: (-(x['rate'] or 0), -x['total']))
+        rows.sort(key=lambda row: (not row['edge_confirmed'], -(row.get('ci_lower') or 0), -row['total']))
         output[fkey] = rows
     return output
 
@@ -994,7 +949,7 @@ def _build_pair_segment_combinations(
 
     for field in fields:
         fkey = field['key']
-        stats: dict[tuple, dict] = defaultdict(lambda: {'total': 0, 'hit': 0})
+        stats = defaultdict(Evidence)
         for items in matches.values():
             preds_by_pid: dict[int, dict] = {}
             for item in items:
@@ -1007,6 +962,8 @@ def _build_pair_segment_combinations(
             for p1, p2 in combinations(sorted_pids, 2):
                 if p1 not in preds_by_pid or p2 not in preds_by_pid:
                     continue
+                if not same_market((preds_by_pid[p1], preds_by_pid[p2]), fkey):
+                    continue
                 pred_val = (preds_by_pid[p1].get('prediction') or {}).get(fkey)
                 if pred_val != (preds_by_pid[p2].get('prediction') or {}).get(fkey):
                     continue
@@ -1016,8 +973,7 @@ def _build_pair_segment_combinations(
                     continue
 
                 key = (p1, p2, pred_val, segment['key'], segment['label'])
-                stats[key]['total'] += 1
-                stats[key]['hit'] += int(bool((preds_by_pid[p1].get('hit') or {}).get(fkey)))
+                stats[key].observe(preds_by_pid[p1], fkey)
 
         rows = []
         for (p1, p2, pred_val, segment_key, segment_label), stat in stats.items():
@@ -1026,9 +982,7 @@ def _build_pair_segment_combinations(
                 'value': pred_val,
                 'market_segment': segment_key,
                 'market_segment_label': segment_label,
-                'total': stat['total'],
-                'hit': stat['hit'],
-                'rate': _safe_rate(stat['hit'], stat['total'])
+                **stat.summary('jingcai_football', comparisons=len(stats))
             })
         rows.sort(key=lambda x: (
             str(x.get('market_segment_label') or ''),
@@ -1069,6 +1023,7 @@ def _build_low_hit_signals(
                 signal_type='consensus_count',
                 value=value,
                 sample_matches=stat['total'],
+                evidence=stat,
                 hit_matches=stat['hit'],
                 predictor_ids=[],
                 predictor_names=[],
@@ -1093,6 +1048,7 @@ def _build_low_hit_signals(
                     signal_type=f'combo_{combo_size}',
                     value=value,
                     sample_matches=stat['total'],
+                    evidence=stat,
                     hit_matches=stat['hit'],
                     predictor_ids=ids,
                     predictor_names=[name_lookup.get(pid, str(pid)) for pid in ids],
@@ -1119,7 +1075,7 @@ def _collect_consensus_count_match_stats(
     matches: dict[tuple, list[dict]],
     field_key: str
 ) -> dict[tuple, dict]:
-    stats: dict[tuple, dict] = defaultdict(lambda: {'total': 0, 'hit': 0})
+    stats = defaultdict(Evidence)
     for items in matches.values():
         value_supporters: dict[str, list[dict]] = defaultdict(list)
         for item in items:
@@ -1132,12 +1088,14 @@ def _collect_consensus_count_match_stats(
         for value, supporters in value_supporters.items():
             if not supporters:
                 continue
+            if not same_market(supporters, field_key):
+                continue
             segment = _build_market_segment(supporters[0], field_key, value)
             for segment_key, segment_label in _iter_all_and_specific_segments(segment):
                 key = (len(supporters), value, segment_key, segment_label)
-                stats[key]['total'] += 1
-                stats[key]['hit'] += int(bool((supporters[0].get('hit') or {}).get(field_key)))
-    return stats
+                stats[key].observe(supporters[0], field_key)
+    lottery = 'pc28' if field_key in ('big_small', 'odd_even', 'combo') else 'jingcai_football'
+    return {key: stat.summary(lottery, comparisons=max(1, len(stats) * 3)) for key, stat in stats.items()}
 
 
 def _collect_value_combo_match_stats(
@@ -1147,7 +1105,7 @@ def _collect_value_combo_match_stats(
     field_key: str,
     combo_size: int
 ) -> dict[tuple, dict]:
-    stats: dict[tuple, dict] = defaultdict(lambda: {'total': 0, 'hit': 0})
+    stats = defaultdict(Evidence)
     predictor_id_set = set(int(pid) for pid in predictor_ids)
 
     for items in matches.values():
@@ -1166,13 +1124,15 @@ def _collect_value_combo_match_stats(
             if len(supporters) < combo_size:
                 continue
             for combo in combinations(sorted(supporters), combo_size):
+                if not same_market([entry[2] for entry in combo], field_key):
+                    continue
                 combo_ids = tuple(pid for pid, _, _ in combo)
                 segment = _build_market_segment(combo[0][2], field_key, value)
                 for segment_key, segment_label in _iter_all_and_specific_segments(segment):
                     key = (combo_ids, value, segment_key, segment_label)
-                    stats[key]['total'] += 1
-                    stats[key]['hit'] += combo[0][1]
-    return stats
+                    stats[key].observe(combo[0][2], field_key)
+    lottery = 'pc28' if field_key in ('big_small', 'odd_even', 'combo') else 'jingcai_football'
+    return {key: stat.summary(lottery, comparisons=max(1, len(stats) * 3)) for key, stat in stats.items()}
 
 
 def _make_low_hit_signal(
@@ -1186,14 +1146,15 @@ def _make_low_hit_signal(
     predictor_names: list[str],
     agree_count: int,
     market_segment: str = 'all',
-    market_segment_label: str = '全部样本'
+    market_segment_label: str = '全部样本',
+    evidence: dict | None = None
 ) -> dict | None:
     rate = _safe_rate(hit_matches, sample_matches)
     if rate is None:
         return None
-    level = _classify_low_hit_level(sample_matches, rate)
-    if not level:
+    if not evidence or evidence.get('evidence_status') != 'negative_edge':
         return None
+    level = 'strong' if sample_matches >= 2 * evidence['reliability_threshold'] else 'weak'
 
     level_label = {
         'strong': '高风险',
@@ -1217,36 +1178,12 @@ def _make_low_hit_signal(
         'level': level,
         'level_label': level_label,
         'severity': severity,
-        'reason': _format_low_hit_reason(sample_matches, rate, level)
+        'baseline_rate': evidence['baseline_rate'],
+        'excess_rate': evidence['excess_rate'],
+        'ci_lower': evidence['ci_lower'], 'ci_upper': evidence['ci_upper'],
+        'reason': f"历史 {sample_matches} 场，命中率 {rate:.2f}%，低于对应基准 {evidence['baseline_rate']:.2f}%，已考虑区间与多重比较"
     }
 
-
-def _classify_low_hit_level(sample_matches: int, rate: float) -> str | None:
-    if sample_matches < LOW_HIT_MIN_SAMPLE:
-        return None
-    if sample_matches >= LOW_HIT_HIGH_SAMPLE:
-        if rate < LOW_HIT_STRONG_RATE:
-            return 'strong'
-        if rate < LOW_HIT_WEAK_RATE:
-            return 'weak'
-        return None
-    if sample_matches >= LOW_HIT_MEDIUM_SAMPLE:
-        if rate < LOW_HIT_STRONG_RATE:
-            return 'strong'
-        if rate < LOW_HIT_WEAK_RATE:
-            return 'weak'
-        return None
-    if rate < LOW_HIT_STRONG_RATE:
-        return 'watch'
-    return None
-
-
-def _format_low_hit_reason(sample_matches: int, rate: float, level: str) -> str:
-    if level == 'strong':
-        return f"历史 {sample_matches} 场，命中率 {rate:.2f}%，低于高风险阈值"
-    if level == 'weak':
-        return f"历史 {sample_matches} 场，命中率 {rate:.2f}%，低于谨慎参考阈值"
-    return f"历史 {sample_matches} 场，命中率 {rate:.2f}%，样本偏少，仅作观察"
 
 
 def _build_today_recommendations(
@@ -1258,7 +1195,9 @@ def _build_today_recommendations(
     low_hit_signals: dict[str, list[dict]],
     predictors_pool: list[dict],
     fields: list[dict],
-    predictor_weights: dict[int, dict[str, float]] | None = None
+    predictor_weights: dict[int, dict[str, float]] | None = None,
+    historical_matches: dict | None = None,
+    similarities: dict | None = None,
 ) -> list[dict]:
     """
     对每场未结算比赛：
@@ -1266,7 +1205,7 @@ def _build_today_recommendations(
       - 关联历史"共识=N且值=V"时的命中率作为参考（粗粒度分组）
       - 当共识方案数 >= 2 时，优先查"实际这几个方案 + 同盘口类型"的两两组合命中率，
         缺失时回退全量两两组合，让强方案集合的真实表现可以独立判断
-      - 标记 is_reliable：粗粒度分组样本 >= MIN_RELIABLE_SAMPLE
+      - 标记样本门槛、基准覆盖和区间证据；不把样本门槛当作优势
       - 计算 weighted_strength：本场该字段所有支持方案的"质量权重"加和。
         仅用于后台排序，前端不展示，让"强方案集合一致"排在"含烂方案的群体共识"之前。
     """
@@ -1329,19 +1268,23 @@ def _build_today_recommendations(
                 supporter_items_by_value[pred_val].append(item)
             if not value_supporters:
                 continue
-            # 共识值 = 票数最多的，若并列取首个
-            consensus_value, supporters = max(
-                value_supporters.items(),
-                key=lambda kv: (len(kv[1]), kv[0])
-            )
-            agree_count = len(supporters)
+            votes = {int(item['predictor_id']): item['prediction'][fkey] for item in items
+                     if (item.get('prediction') or {}).get(fkey) not in (None, '', 'null')}
+            decision = choose_vote(votes)
+            if not same_market(items, fkey):
+                decision = {'value': None, 'status': 'market_conflict', 'scores': {}}
+            consensus_value = decision['value']
+            supporters = value_supporters.get(consensus_value, [])
+            agree_count = len(supporters) if consensus_value else max(map(len, value_supporters.values()))
+            lottery = items[0].get('lottery_type') or ('pc28' if fkey in ('big_small', 'odd_even', 'combo') else 'jingcai_football')
+            minimum = MIN_SAMPLES.get(lottery, 30)
             segment = _build_market_segment((supporter_items_by_value.get(consensus_value) or [items[0]])[0], fkey, consensus_value)
             historical = rate_lookup.get(fkey, {}).get((agree_count, consensus_value, segment['key']))
             if not historical:
                 historical = rate_lookup.get(fkey, {}).get((agree_count, consensus_value, 'all'))
             historical_rate = historical.get('match_rate') if historical else None
             historical_sample = int(historical.get('match_total') if historical else 0)
-            is_reliable = historical_sample >= MIN_RELIABLE_SAMPLE and historical_rate is not None
+            is_reliable = historical_sample >= minimum and historical_rate is not None
 
             # 细粒度：实际共识方案两两组合的历史表现
             pair_breakdown = _build_pair_breakdown_for_supporters(
@@ -1351,7 +1294,9 @@ def _build_today_recommendations(
                 market_segment=segment,
                 pair_lookup=pair_lookup.get(fkey) or {},
                 pair_segment_lookup=pair_segment_lookup.get(fkey) or {},
-                name_lookup=name_lookup
+                name_lookup=name_lookup,
+                historical_matches=historical_matches,
+                lottery_type=lottery,
             )
 
             # 加权共识强度：本场该字段所有支持方案的权重加和。
@@ -1372,6 +1317,31 @@ def _build_today_recommendations(
                 'field': fkey,
                 'field_label': field['label'],
                 'consensus_value': consensus_value,
+                'decision_status': decision['status'],
+                'evidence_status': (historical or {}).get('evidence_status') or 'insufficient_sample',
+                'edge_confirmed': bool((historical or {}).get('edge_confirmed')),
+                'ci_lower': (historical or {}).get('ci_lower'),
+                'ci_upper': (historical or {}).get('ci_upper'),
+                'baseline_rate': (historical or {}).get('baseline_rate'),
+                'excess_rate': (historical or {}).get('excess_rate'),
+                'smoothed_rate': (historical or {}).get('smoothed_rate'),
+                'validation_status': 'not_forward_validated',
+                'market_snapshot_source': items[0].get('market_snapshot_source'),
+                'event_time': items[0].get('event_time') or '',
+                'market_handicap': ((items[0].get('market_snapshot') or {}).get('rqspf') or {}).get('handicap'),
+                'current_baselines': {
+                    value: baseline_probability(
+                        max(items, key=lambda item: str(item.get('created_at') or '')), fkey, value)
+                    for value in value_supporters
+                },
+                'candidate_methods': {
+                    method: choose_vote(
+                        votes, weights={pid: (weights_lookup.get(pid) or {}).get(fkey, 0) for pid in votes},
+                        similarities={tuple(row['pair']): row['highly_similar'] for row in (similarities or {}).get(fkey, [])},
+                        method=method,
+                    ) if decision['status'] != 'market_conflict' else {'value': None, 'status': 'market_conflict', 'scores': {}}
+                    for method in ('quality', 'diversified')
+                },
                 'market_segment': segment['key'],
                 'market_segment_label': segment['label'],
                 'agree_count': agree_count,
@@ -1390,7 +1360,7 @@ def _build_today_recommendations(
                 'historical_rate': historical_rate,
                 'historical_sample': historical_sample,
                 'is_reliable': is_reliable,
-                'reliability_threshold': MIN_RELIABLE_SAMPLE,
+                'reliability_threshold': minimum,
                 # 细粒度：实际方案两两组合
                 'pair_breakdown': pair_breakdown,
                 # 加权信号（仅用于后台排序，前端不展示）
@@ -1406,35 +1376,14 @@ def _build_today_recommendations(
                 'fields': per_field_rec
             })
 
-    # 排序：贝叶斯收缩 — 小样本不会因为偶然 100% 排到前面；
-    # 同时叠加 weighted_strength：让"强方案一致"高于"含烂方案的群体共识"。
-    # weighted_strength 本身就是该字段所有支持方案的权重之和，
-    # 已经反映了"多少强方案 + 多少烂方案"的净效益，不需要再乘 agree_count。
-    # 我们把它放大到与 rate 同量级（× 100），并乘上一个可调系数 W_BOOST 来强化加权奖励。
-    # W_BOOST = 2.5 让烂方案带来的负权重足以"压过 1 个共识方案的 agree×rate 增量"，
-    # 实战意义：含 1 个烂方案的 N+1 人共识不应该排在干净的 N 人共识前面。
-    W_BOOST = 2.5
+    # Only independent evidence affects prominence. Vote count is not a probability.
     def score(rec):
-        best = float('-inf')
-        for f in rec['fields']:
-            agree = f.get('agree_count') or 0
-            sample = f.get('historical_sample') or 0
-            shrinkage = min(1.0, sample / float(MIN_RELIABLE_SAMPLE)) if MIN_RELIABLE_SAMPLE > 0 else 1.0
-            coarse_rate = (f.get('historical_rate') or 0) * shrinkage
-            coarse_score = agree * coarse_rate
-            pair_avg = (f.get('pair_breakdown') or {}).get('avg_rate') or 0
-            pair_n = (f.get('pair_breakdown') or {}).get('total_sample') or 0
-            pair_shrinkage = min(1.0, pair_n / float(MIN_RELIABLE_SAMPLE)) if MIN_RELIABLE_SAMPLE > 0 else 1.0
-            pair_score = pair_avg * pair_shrinkage * agree
-            # weighted_strength 是支持方案"质量加和"，正值代表强方案多，负值代表烂方案多。
-            # 放大到 [-50, +100] 范围（× 100 × W_BOOST）；含烂方案时 weighted 为负或较低。
-            weighted_bonus = (f.get('weighted_strength') or 0) * 100 * W_BOOST
-            best = max(
-                best,
-                coarse_score + weighted_bonus,
-                pair_score + weighted_bonus
-            )
-        return best
+        return max((
+            (bool(f.get('consensus_value')), bool(f.get('edge_confirmed')),
+             f.get('excess_rate') if f.get('excess_rate') is not None else -100,
+             f.get('historical_sample') or 0)
+            for f in rec['fields']
+        ), default=(False, False, -100, 0))
     recommendations.sort(key=score, reverse=True)
     return recommendations
 
@@ -1520,84 +1469,56 @@ def _build_low_hit_matches_for_field(
 
 
 def _build_pair_breakdown_for_supporters(
-    *,
-    supporters: list[int],
-    field_key: str,
-    prediction_value: str,
-    market_segment: dict,
-    pair_lookup: dict[tuple, dict],
-    pair_segment_lookup: dict[tuple, dict],
-    name_lookup: dict[int, str]
+    *, supporters: list[int], field_key: str, prediction_value: str | None,
+    market_segment: dict, pair_lookup: dict, pair_segment_lookup: dict,
+    name_lookup: dict[int, str], historical_matches: dict | None = None,
+    lottery_type: str = 'jingcai_football',
 ) -> dict:
-    """
-    给定本场实际共识的 supporters（>=2 个方案），优先从同盘口类型组合查历史命中率，
-    缺失时回退全量组合，并计算 avg_rate / max_rate。
-
-    返回结构：
-        {
-          "pairs": [
-              {"pair":[p1,p2], "names":[n1,n2], "rate":..., "total":..., "hit":...},
-              ...
-          ],
-          "avg_rate": float | None,    # 加权平均（按各 pair 的 total）
-          "max_rate": float | None,
-          "max_pair": [p1, p2] | None,
-          "total_sample": int           # 所有 pair 的 total 之和
-        }
-    """
-    pairs_out: list[dict] = []
-    if len(supporters) < 2:
-        return {'pairs': [], 'avg_rate': None, 'max_rate': None,
-                'max_pair': None, 'total_sample': 0, 'source': 'none'}
-
+    """Pairs are descriptive; their joint sample is the union of matching events."""
+    pairs = []
     segment_key = (market_segment or {}).get('key') or 'all'
-    segment_label = (market_segment or {}).get('label') or '全部样本'
-    segment_match_count = 0
-    for p1, p2 in combinations(sorted(supporters), 2):
-        row = None
-        source = 'all'
-        if segment_key != 'all':
-            row = pair_segment_lookup.get((p1, p2, prediction_value, segment_key))
-            if row:
-                source = 'segment'
-                segment_match_count += 1
+    for p1, p2 in combinations(sorted(set(supporters)), 2):
+        row = pair_segment_lookup.get((p1, p2, prediction_value, segment_key)) if segment_key != 'all' else None
+        source = 'segment' if row else 'value'
         if not row:
-            row = pair_lookup.get((p1, p2))
+            overall = pair_lookup.get((p1, p2)) or {}
+            row = (overall.get('by_value') or {}).get(prediction_value)
         if not row:
             continue
-        pairs_out.append({
-            'pair': [p1, p2],
-            'names': [name_lookup.get(p1, str(p1)), name_lookup.get(p2, str(p2))],
-            'source': source,
-            'market_segment': row.get('market_segment') if source == 'segment' else 'all',
-            'market_segment_label': row.get('market_segment_label') if source == 'segment' else '全部样本',
-            'rate': row.get('rate'),
-            'total': int(row.get('total') or 0),
-            'hit': int(row.get('hit') or 0)
+        pairs.append({
+            **row, 'pair': [p1, p2], 'names': [name_lookup.get(p1, str(p1)), name_lookup.get(p2, str(p2))],
+            'source': source, 'market_segment': segment_key if source == 'segment' else 'all',
+            'market_segment_label': (market_segment or {}).get('label') if source == 'segment' else '同方向历史',
         })
 
-    if not pairs_out:
-        return {'pairs': [], 'avg_rate': None, 'max_rate': None,
-                'max_pair': None, 'total_sample': 0, 'source': 'none'}
-
-    total_sample = sum(p['total'] for p in pairs_out)
-    if total_sample <= 0:
-        avg_rate = None
-    else:
-        weighted_hit = sum(p['hit'] for p in pairs_out)
-        avg_rate = round(100.0 * weighted_hit / total_sample, 2)
-
-    max_p = max(pairs_out, key=lambda p: p.get('rate') or -1)
+    all_samples, segment_samples = Evidence(), Evidence()
+    wanted = set(supporters)
+    for items in (historical_matches or {}).values():
+        agreeing = {int(item['predictor_id']): item for item in items
+                    if int(item['predictor_id']) in wanted
+                    and prediction_value is not None
+                    and (item.get('prediction') or {}).get(field_key) == prediction_value
+                    and (item.get('hit') or {}).get(field_key) is not None}
+        if len(agreeing) < 2:
+            continue
+        if not same_market(agreeing.values(), field_key):
+            continue
+        representative = max(agreeing.values(), key=lambda item: str(item.get('created_at') or ''))
+        all_samples.observe(representative, field_key)
+        if segment_key != 'all' and _build_market_segment(representative, field_key, prediction_value)['key'] == segment_key:
+            segment_samples.observe(representative, field_key)
+    use_segment = segment_key != 'all'
+    # A sparse specific market never silently borrows confidence from other markets.
+    stat = (segment_samples if use_segment else all_samples).summary(lottery_type)
+    highest = max(pairs, key=lambda row: row.get('rate') or 0, default={})
     return {
-        'pairs': sorted(pairs_out, key=lambda p: -(p.get('rate') or 0)),
-        'avg_rate': avg_rate,
-        'max_rate': max_p.get('rate'),
-        'max_pair': max_p.get('pair'),
-        'total_sample': total_sample,
-        'source': 'segment' if segment_match_count else 'all',
-        'segment_match_count': segment_match_count,
-        'market_segment': segment_key if segment_match_count else 'all',
-        'market_segment_label': segment_label if segment_match_count else '全部样本'
+        **stat, 'pairs': sorted(pairs, key=lambda row: -(row.get('rate') or 0)),
+        'avg_rate': stat['rate'], 'total_sample': stat['total'],
+        'pair_observation_count': sum(int(row.get('total') or 0) for row in pairs),
+        'max_rate': highest.get('rate'), 'max_pair': highest.get('pair'),
+        'source': 'segment' if use_segment else 'value',
+        'segment_match_count': sum(row['source'] == 'segment' for row in pairs),
+        'market_segment': segment_key, 'market_segment_label': (market_segment or {}).get('label') or '同方向历史',
     }
 
 
@@ -1686,6 +1607,14 @@ def _merge_per_predictor_with_archive(
             metric['total'] += int(archived.get('total') or 0)
             metric['hit'] += int(archived.get('hit') or 0)
             metric['rate'] = _safe_rate(metric['hit'], metric['total'])
+            snapshot_stat = Evidence(
+                total=metric['total'], hit=metric['hit'],
+                baseline_total=metric.get('baseline_sample') or 0,
+                baseline_hit=metric.get('baseline_hit') or 0,
+                expected_hit=(metric.get('baseline_sample') or 0) * (metric.get('baseline_rate') or 0) / 100,
+            )
+            metric.update(snapshot_stat.summary('jingcai_football', comparisons=len(per_predictor)))
+            metric['archived_sample'] = int(archived.get('total') or 0)
     # 重新按主字段排序
     primary_field = fields[0]['key'] if fields else None
     if primary_field:
@@ -1911,11 +1840,9 @@ def build_pc28_consensus_execution_export(
     value = str(field_row['consensus_value'])
     supporter_ids = sorted(int(item) for item in field_row.get('supporters') or [])
     historical_rate = field_row.get('historical_rate')
-    confidence = (
-        round(float(historical_rate) / 100.0, 4)
-        if historical_rate is not None
-        else round(len(supporter_ids) / max(1, len(pool_ids)), 4)
-    )
+    confidence = (round(float(field_row['smoothed_rate']) / 100.0, 4)
+                  if field_row.get('smoothed_rate') is not None
+                  else baseline_probability({'lottery_type': 'pc28'}, normalized_field, value))
     config_parts = [normalized_field, str(agreement)]
     if historical_rate_floor is not None:
         config_parts.extend([
@@ -1936,6 +1863,12 @@ def build_pc28_consensus_execution_export(
             'supporter_predictor_ids': supporter_ids,
             'predictor_ids': pool_ids,
             'consensus_config': config_key,
+            'evidence_version': EVIDENCE_VERSION,
+            'confidence_kind': 'smoothed_historical_frequency',
+            'confidence_calibrated': False,
+            'evidence_status': field_row.get('evidence_status') or 'insufficient_sample',
+            'ci_lower': field_row.get('ci_lower'), 'ci_upper': field_row.get('ci_upper'),
+            'baseline_rate': field_row.get('baseline_rate'),
             'historical_rate': historical_rate,
             'historical_sample': int(field_row.get('historical_sample') or 0),
             'historical_rate_threshold': historical_rate_floor,
@@ -2058,9 +1991,7 @@ def build_pc28_best_pair_execution_export(
         pair_lookup[pair] = {
             'predictor_ids': list(pair),
             'predictor_names': [name_lookup.get(item, f'方案#{item}') for item in pair],
-            'historical_rate': row.get('rate'),
-            'historical_sample': int(row.get('total') or 0),
-            'historical_hit': int(row.get('hit') or 0),
+            'by_value': row.get('by_value') or {},
         }
 
     recommendations = sorted(
@@ -2091,20 +2022,27 @@ def build_pc28_best_pair_execution_export(
             pair_row = pair_lookup.get(tuple(pair))
             if not pair_row:
                 continue
-            rate = pair_row.get('historical_rate')
-            sample = int(pair_row.get('historical_sample') or 0)
+            direction = pair_row['by_value'].get(value) or {}
+            rate = direction.get('rate')
+            sample = int(direction.get('total') or 0)
             if rate is None or float(rate) < historical_rate_floor:
                 continue
             if sample < historical_sample_floor:
                 continue
             qualified.append({
-                **pair_row,
+                'predictor_ids': pair_row['predictor_ids'],
+                'predictor_names': pair_row['predictor_names'],
+                'historical_rate': rate, 'historical_sample': sample,
+                'historical_hit': direction.get('hit') or 0,
+                'ci_lower': direction.get('ci_lower'), 'ci_upper': direction.get('ci_upper'),
+                'baseline_rate': direction.get('baseline_rate'), 'smoothed_rate': direction.get('smoothed_rate'),
+                'evidence_status': direction.get('evidence_status'),
                 'bet_value': str(value),
             })
 
     qualified.sort(
         key=lambda item: (
-            -float(item['historical_rate']),
+            -float(item.get('ci_lower') or 0),
             -int(item['historical_sample']),
             tuple(item['predictor_ids']),
         )
@@ -2125,11 +2063,17 @@ def build_pc28_best_pair_execution_export(
     signal = {
         'bet_type': normalized_field,
         'bet_value': value,
-        'confidence': round(float(selected['historical_rate']) / 100.0, 4),
+        'confidence': round(float(selected['smoothed_rate']) / 100.0, 4),
         'message_text': f'{value}10',
         'normalized_payload': {
             'primary_metric': normalized_field,
             'selection_mode': 'best_consensus_pair',
+            'evidence_version': EVIDENCE_VERSION,
+            'confidence_kind': 'smoothed_historical_frequency',
+            'confidence_calibrated': False,
+            'evidence_status': selected.get('evidence_status'),
+            'ci_lower': selected.get('ci_lower'), 'ci_upper': selected.get('ci_upper'),
+            'baseline_rate': selected.get('baseline_rate'),
             'consensus_count': 2,
             'predictor_ids': pool_ids,
             'supporter_predictor_ids': selected['predictor_ids'],

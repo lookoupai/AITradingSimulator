@@ -168,6 +168,8 @@ def _build_prompt(
 - 数据要引用上面给出的真实数字，不要编造。
 - 如果数据不足以回答，明确说不足。
 - 样本数不足时必须明确提示不可靠，不要把小样本高命中率说成稳定规律。
+- 历史命中率不是下一场概率。is_reliable 只表示样本达到展示门槛；必须同时解释 baseline_rate、置信区间和 evidence_status。
+- 票数并列没有推荐。缺少预测时赔率、基准不足或 no_edge 时不得描述为优势或低风险。高相似方案不代表独立证据。
 - 不要输出 JSON、Markdown、代码块或额外说明。
 """
 
@@ -284,7 +286,12 @@ def _compact_per_predictor(per_predictor: list[dict], fields: list[dict]) -> lis
                 key: {
                     'total': (metrics.get(key) or {}).get('total'),
                     'hit': (metrics.get(key) or {}).get('hit'),
-                    'rate': (metrics.get(key) or {}).get('rate')
+                    'rate': (metrics.get(key) or {}).get('rate'),
+                    'baseline_rate': (metrics.get(key) or {}).get('baseline_rate'),
+                    'excess_rate': (metrics.get(key) or {}).get('excess_rate'),
+                    'ci_lower': (metrics.get(key) or {}).get('ci_lower'),
+                    'ci_upper': (metrics.get(key) or {}).get('ci_upper'),
+                    'evidence_status': (metrics.get(key) or {}).get('evidence_status'),
                 }
                 for key in field_keys
             }
@@ -296,7 +303,7 @@ def _compact_today_recommendations(recommendations: list[dict]) -> list[dict]:
     compacted = []
     for item in recommendations[:MAX_TODAY_RECOMMENDATIONS_IN_CHAT_CONTEXT]:
         fields = []
-        for field in (item.get('fields') or [])[:2]:
+        for field in (item.get('fields') or [])[:3]:
             fields.append({
                 'field': field.get('field'),
                 'field_label': field.get('field_label'),
@@ -306,6 +313,12 @@ def _compact_today_recommendations(recommendations: list[dict]) -> list[dict]:
                 'agree_count': field.get('agree_count'),
                 'historical_rate': field.get('historical_rate'),
                 'historical_sample': field.get('historical_sample'),
+                'decision_status': field.get('decision_status'),
+                'baseline_rate': field.get('baseline_rate'),
+                'ci_lower': field.get('ci_lower'), 'ci_upper': field.get('ci_upper'),
+                'excess_rate': field.get('excess_rate'),
+                'evidence_status': field.get('evidence_status'),
+                'validation_status': field.get('validation_status'),
                 'weighted_strength': field.get('weighted_strength'),
                 'low_hit_by_value': _compact_low_hit_by_value(field.get('low_hit_by_value') or {}),
                 'is_reliable': field.get('is_reliable')
@@ -408,7 +421,7 @@ def _build_prediction_consensus(predictions: list[dict]) -> dict:
             key=lambda row: (row[1], row[0])
         )
         consensus[field_key] = {
-            'value': consensus_value,
+            'value': consensus_value if list(distribution.values()).count(agree_count) == 1 else None,
             'agree_count': agree_count,
             'distribution': distribution
         }
@@ -423,7 +436,8 @@ def _compact_rows_by_field(rows_by_field: dict, limit: int = 6) -> dict:
         sorted_rows = sorted(
             rows,
             key=lambda row: (
-                row.get('rate') or 0,
+                bool(row.get('edge_confirmed')),
+                row.get('ci_lower') or 0,
                 row.get('total') or 0,
                 row.get('agree_count') or 0
             ),
@@ -436,7 +450,10 @@ def _compact_rows_by_field(rows_by_field: dict, limit: int = 6) -> dict:
                 'pair': row.get('pair'),
                 'total': row.get('total'),
                 'hit': row.get('hit'),
-                'rate': row.get('rate')
+                'rate': row.get('rate'),
+                'baseline_rate': row.get('baseline_rate'),
+                'ci_lower': row.get('ci_lower'), 'ci_upper': row.get('ci_upper'),
+                'evidence_status': row.get('evidence_status'),
             }
             for row in sorted_rows[:limit]
         ]
@@ -486,7 +503,7 @@ def _build_today_recommendation_fallback_reply(summary: dict) -> str:
 
     best = rows[0]
     lines = [
-        f"结论：最值得优先关注的是 {best['title']}，推荐 {best['field_label']}={best['value']}；"
+        f"结论：当前共识候选包括 {best['title']}，方向 {best['field_label']}={best['value']}；"
         f"历史命中率 {best['rate_text']}，样本 {best['sample_text']}，共识 {best['agree_count']} 个方案。",
         '风险排序：'
     ]
@@ -495,19 +512,19 @@ def _build_today_recommendation_fallback_reply(summary: dict) -> str:
             f"{row['risk']}：{row['title']} - {row['field_label']}={row['value']} - "
             f"{row['agree_count']} 方案共识，历史命中率 {row['rate_text']}，样本 {row['sample_text']}"
         )
-    lines.append('注意事项：这是基于历史共识规律的排序，不是确定赛果；样本不足或临场阵容变化会显著增加风险。')
+    lines.append('注意事项：历史统计不等于下一场概率；缺少基准或前向验证时，不判断为稳定优势。')
     return '\n'.join(lines)
 
 
 def _select_best_recommendation_field(fields: list[dict]) -> dict | None:
-    candidates = [field for field in fields if isinstance(field, dict)]
+    candidates = [field for field in fields if isinstance(field, dict) and field.get('consensus_value')]
     if not candidates:
         return None
     return max(
         candidates,
         key=lambda field: (
-            1 if field.get('is_reliable') else 0,
-            float(field.get('historical_rate') or 0),
+            1 if field.get('edge_confirmed') else 0,
+            float(field.get('excess_rate') or 0),
             int(field.get('historical_sample') or 0),
             int(field.get('agree_count') or 0),
             float(field.get('weighted_strength') or 0)
@@ -520,11 +537,11 @@ def _format_recommendation_row(item: dict, field: dict) -> dict:
     sample = field.get('historical_sample')
     agree_count = int(field.get('agree_count') or 0)
     is_reliable = bool(field.get('is_reliable'))
-    risk = '高风险'
-    if is_reliable and agree_count >= 4 and (rate or 0) >= 55:
-        risk = '低风险'
-    elif is_reliable and agree_count >= 3 and (rate or 0) >= 45:
-        risk = '中风险'
+    risk = '尚未证实优势'
+    if field.get('evidence_status') == 'positive_edge':
+        risk = '历史优势候选，待前向验证'
+    elif field.get('evidence_status') == 'baseline_missing':
+        risk = '缺少比较基准'
 
     return {
         'risk': risk,

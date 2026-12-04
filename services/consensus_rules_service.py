@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from datetime import datetime, timedelta, timezone
 
 from ai_trader import AIPredictor
 from services.consensus_analysis_service import (
@@ -22,12 +23,13 @@ from services.consensus_analysis_service import (
     RANDOM_BASELINE_RATE,
     MIN_SAMPLE_FOR_WEIGHT
 )
+from services.consensus_evidence import EVIDENCE_VERSION, MIN_SAMPLES
 
 
 # AI 提示词
 SYSTEM_PROMPT = (
     '你是 AITradingSimulator 平台的竞彩足球方案规则生成助手。'
-    '基于用户当前方案池和历史共识统计数据，生成 3-6 条可操作的决策规则。'
+    '基于用户当前方案池和历史共识统计数据，生成 0-6 条有依据的候选规则。'
     '禁止编造未给出的数据。禁止输出 Markdown / 代码块 / JSON 之外的字符。'
     '你必须只输出一个 JSON 对象，schema 严格如下：\n'
     '{\n'
@@ -71,6 +73,10 @@ KNOWN_CONDITION_TYPES = {
 MIN_SAMPLE_COUNT = 30
 
 
+def minimum_rule_samples(lottery_type):
+    return max(MIN_SAMPLE_COUNT, MIN_SAMPLES.get(lottery_type, MIN_SAMPLE_COUNT))
+
+
 def generate_consensus_rules(
     *,
     api_key: str,
@@ -87,9 +93,10 @@ def generate_consensus_rules(
     if not consensus_summary or not consensus_summary.get('predictors'):
         raise ValueError('共识统计数据为空，无法生成规则')
 
-    sample_count = int(consensus_summary.get('settled_item_count') or 0)
-    if sample_count < MIN_SAMPLE_COUNT:
-        raise ValueError(f'样本量不足（{sample_count} 条），至少需要 {MIN_SAMPLE_COUNT} 条已结算预测才能生成稳定的规则')
+    sample_count = int(consensus_summary.get('sample_count') or 0)
+    minimum = minimum_rule_samples(consensus_summary.get('lottery_type'))
+    if sample_count < minimum:
+        raise ValueError(f'样本量不足（{sample_count} 个独立事件），至少需要 {minimum} 个已结算事件才能分析规则')
 
     prompt = _build_prompt(consensus_summary=consensus_summary, user_message=user_message)
     client = AIPredictor(
@@ -101,7 +108,7 @@ def generate_consensus_rules(
     )
     result = client.run_json_task(
         prompt=prompt,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=_system_prompt_for(consensus_summary),
         max_output_tokens=2400
     )
     payload = result.get('payload') or {}
@@ -109,8 +116,8 @@ def generate_consensus_rules(
         raise ValueError('AI 返回的不是 JSON 对象')
 
     raw_rules = payload.get('rules')
-    if not isinstance(raw_rules, list) or not raw_rules:
-        raise ValueError('AI 没有生成任何规则')
+    if not isinstance(raw_rules, list):
+        raise ValueError('AI 返回的 rules 必须为数组；无可用规则时允许空数组')
 
     # 标准化规则
     cleaned_rules = []
@@ -118,10 +125,17 @@ def generate_consensus_rules(
         if not isinstance(item, dict):
             continue
         cleaned = _normalize_rule(item, default_id=f'rule_{idx + 1}')
-        if cleaned:
+        if cleaned and _validate_rule(cleaned, consensus_summary):
+            evidence = _rule_evidence(cleaned, consensus_summary)
+            cleaned.update({
+                'evidence_version': EVIDENCE_VERSION,
+                'evidence_status': evidence.get('evidence_status') or 'insufficient_sample',
+                'confidence': 'medium' if evidence.get('evidence_status') in ('positive_edge', 'negative_edge') else 'low',
+                'validation_status': 'not_forward_validated',
+            })
             cleaned_rules.append(cleaned)
 
-    if not cleaned_rules:
+    if raw_rules and not cleaned_rules:
         raise ValueError('AI 生成的规则全部无效')
 
     return {
@@ -134,6 +148,81 @@ def generate_consensus_rules(
         'latency_ms': result.get('latency_ms'),
         'raw_response': (result.get('raw_response') or '')[:2000]
     }
+
+
+def _system_prompt_for(summary):
+    fields = [field['key'] for field in summary.get('fields') or []]
+    label = summary.get('lottery_label') or summary.get('lottery_type') or '当前彩种'
+    return (SYSTEM_PROMPT.replace('竞彩足球', label).replace('spf 或 rqspf', ' 或 '.join(fields))
+            + '\n本次只允许字段：' + ', '.join(fields)
+            + '。允许返回 rules: []。置信度由服务端校验，不能把历史命中率当成下一场概率。')
+
+
+def _validate_rule(rule, summary):
+    fields = {field['key'] for field in summary.get('fields') or []}
+    ids = {int(p['id']) for p in summary.get('predictors') or []}
+    cm = rule['condition_match']
+    kind = cm.get('type')
+    if rule['field'] not in fields or kind not in KNOWN_CONDITION_TYPES:
+        return False
+    if kind == 'exclude_predictor':
+        try:
+            return int(cm.get('predictor')) in ids
+        except (ValueError, TypeError):
+            return False
+    cm.setdefault('field', rule['field'])
+    if cm['field'] != rule['field']:
+        return False
+    allowed = {'big_small': ('大', '小'), 'odd_even': ('单', '双'),
+               'combo': ('大单', '大双', '小单', '小双'), 'spf': ('胜', '平', '负'), 'rqspf': ('胜', '平', '负')}
+    # A directional rule must identify the outcome whose evidence it cites.
+    if cm.get('value') not in allowed.get(rule['field'], ()):
+        return False
+    try:
+        if kind == 'pair_agree':
+            pids = [int(pid) for pid in cm.get('predictors') or []]
+            return len(pids) == 2 and len(set(pids)) == 2 and set(pids) <= ids
+        if kind == 'n_agree':
+            return 2 <= int(cm.get('n') or 0) <= len(ids)
+        if kind == 'majority_agree':
+            return 0.5 < float(cm.get('threshold') or 0) <= 1
+    except (ValueError, TypeError):
+        return False
+    return kind == 'all_agree'
+
+
+def _rule_evidence(rule, summary):
+    cm = rule['condition_match']
+    field, value = rule['field'], cm.get('value')
+    if cm.get('type') == 'pair_agree':
+        pair = sorted(int(pid) for pid in cm['predictors'])
+        row = next((row for row in (summary.get('pair_combinations') or {}).get(field, []) if row['pair'] == pair), {})
+        return (row.get('by_value') or {}).get(value) or {}
+    if cm.get('type') in ('n_agree', 'all_agree'):
+        count = int(cm.get('n') or 0) if cm['type'] == 'n_agree' else len(summary.get('predictors') or [])
+        return next((row for row in (summary.get('consensus_by_count') or {}).get(field, [])
+                     if row['agree_count'] == count and row['value'] == value
+                     and row.get('market_segment', 'all') == cm.get('market_segment', 'all')), {})
+    return {}
+
+
+def prepare_saved_rules(row):
+    """Retain saved rules, while preventing old evidence from retaining a high label."""
+    if not row:
+        return row
+    result = dict(row)
+    try:
+        updated = datetime.fromisoformat(row.get('updated_at') or '').replace(tzinfo=None)
+        stale = updated < datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=max(1, int(row.get('window_days') or 30)))
+    except (ValueError, TypeError):
+        stale = True
+    result['rules'] = []
+    for raw in row.get('rules') or []:
+        rule = dict(raw)
+        rule['needs_revalidation'] = stale or rule.get('evidence_version') != EVIDENCE_VERSION
+        rule['confidence'] = 'low' if rule['needs_revalidation'] else ('medium' if rule.get('evidence_status') in ('positive_edge', 'negative_edge') else 'low')
+        result['rules'].append(rule)
+    return result
 
 
 def score_today_against_rules(
@@ -200,7 +289,9 @@ def score_today_against_rules(
                     'rule_title': rule.get('title'),
                     'field': rule.get('field'),
                     'action': rule.get('action'),
-                    'confidence': rule.get('confidence'),
+                    'confidence': ('medium' if rule.get('evidence_version') == EVIDENCE_VERSION
+                                   and not rule.get('needs_revalidation')
+                                   and rule.get('evidence_status') in ('positive_edge', 'negative_edge') else 'low'),
                     'rationale': rule.get('rationale'),
                     'consensus_value': hit_value
                 })
@@ -289,12 +380,12 @@ def _build_prompt(*, consensus_summary: dict, user_message: str) -> str:
     extra = (user_message or '').strip()
     extra_section = f'\n\n用户额外要求：\n{extra}\n' if extra else ''
 
-    return f"""请为下面这个用户的方案池生成 3-6 条专属决策规则。
+    return f"""请为下面这个用户的方案池生成 0-6 条有统计依据的专属决策规则。
 
 === 当前方案池 ===
 {pool_block}
 
-=== 方案质量分级（命中率减各字段随机基准；每条记录里 baseline_pct 是该字段的基准） ===
+=== 方案质量分级（相对预测方向／预测时市场基准；缺失基准时不可判断优势） ===
 {quality_block}
 
 === 共识分析数据 ===
@@ -303,11 +394,11 @@ def _build_prompt(*, consensus_summary: dict, user_message: str) -> str:
 要求：
 - 引用真实数字（pair_combinations / consensus_by_count 中的 rate/total/hit）。
 - 规则中的 predictor id 必须来自当前方案池，不要编造。
-- 至少给出一条 confidence: "high" 的规则；如有反向规律（例如全员一致反而错），也用一条规则提示。
-- **优先考虑"强方案"组合（quality=high），警惕含"反指标"方案（quality=anti）的共识** — 反指标方案历史命中率低于随机，参与共识反而是危险信号。
+- 允许没有可用规则，此时 rules 返回空数组并解释原因。证据不足时不得给出高置信规则；历史命中率不是下一场的概率。
+- 只把超过对应基准且通过区间检查的方案作为优势候选。低于基准不等于反向操作有效；多个高度相似方案不代表多份独立证据。
 - condition_match.type="n_agree" 表示**恰好 N 个方案一致**，不是至少 N 个；全员一致只能用 all_agree。不要让"三方案共识"类规则覆盖全员一致场景。
 - 如果同时发现"三方案共识可参考"和"全员一致是陷阱"，两条规则必须保持互斥：前者用 n_agree 且 n=3，后者用 all_agree。
-- **让球（rqspf）规则必须锁定单一预测值**：让球胜平负只有3个选项（胜/平/负），选2个等于随机猜，胜率约66%毫无参考价值。因此 rqspf 字段的 condition_match 必须指定 value（如 "胜" 或 "负"），不得省略。只有锁定单一值才有信息量。
+- 所有可触发规则必须锁定单一 value，引用该方向的样本与基准。让球规则还需结合具体让球数；缺失预测时赔率时说明无法评估相对市场优势。
 - **全员一致陷阱的 all_agree 规则必须限定 value**：all_agree 不指定 value 时含义是"不管预测什么都算陷阱"，但不同值的陷阱意义不同。应该针对具体值（如全员一致预测"胜"时才是陷阱）来生成规则，避免过于宽泛。
 - summary 用一句中文概括最重要的 1-2 个发现。
 - 严格输出 JSON：{{"summary":"...","rules":[...]}}
@@ -319,17 +410,7 @@ def _build_quality_signals_block(
     fields: list[dict],
     lottery_type: str = 'jingcai_football'
 ) -> str:
-    """
-    把每个方案在每个字段上的"质量分级"渲染成 prompt 块。
-
-    quality 标签：
-      - "high"   : 权重 > 0.10 （命中率超过随机基准 10 个百分点以上）
-      - "neutral": -0.05 <= 权重 <= 0.10
-      - "anti"   : 权重 < -0.05 （反指标，命中率明显低于随机）
-      - "n/a"    : 样本不足或缺失（视为中性，不参与判断）
-
-    随机基准和最小样本量阈值都按彩种查表（PC28 用 25%/200，竞彩用 33.33%/30）。
-    """
+    """Render evidence against frozen market / directional theoretical baselines."""
     if not per_predictor or not fields:
         return '（无方案数据）'
 
@@ -349,13 +430,13 @@ def _build_quality_signals_block(
             rate = metric.get('rate')
             total = int(metric.get('total') or 0)
             w = (weights.get(pid) or {}).get(fkey, 0.0)
-            baseline = definition.baseline_for(fkey)
-            if rate is None or total < min_sample:
+            baseline = metric.get('baseline_rate')
+            if rate is None or total < min_sample or baseline is None:
                 quality = 'n/a'
-            elif w > 0.10:
-                quality = 'high'
-            elif w < -0.05:
-                quality = 'anti'
+            elif metric.get('evidence_status') == 'positive_edge':
+                quality = 'positive_edge'
+            elif metric.get('evidence_status') == 'negative_edge':
+                quality = 'negative_edge'
             else:
                 quality = 'neutral'
             lines.append({
@@ -437,6 +518,10 @@ def _check_rule_triggered(
         return False, None
     field_info = field_distribution.get(field_key)
     if not field_info:
+        return False, None
+    if field_info.get('decision_status') == 'market_conflict':
+        return False, None
+    if cm.get('market_segment') and cm['market_segment'] != field_info.get('market_segment'):
         return False, None
 
     target_value = cm.get('value')  # 可选

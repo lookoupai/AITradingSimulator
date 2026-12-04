@@ -6416,10 +6416,51 @@ def api_consensus_analysis():
             lottery_type=lottery_type,
             time_window_days=window
         )
+        from services.consensus_forecast_service import (
+            pc28_recording_target, record_consensus_forecasts, recorded_performance,
+        )
+        record_consensus_forecasts(
+            db, analysis,
+            pc28_target=pc28_recording_target(db) if lottery_type == 'pc28' else None,
+        )
+        analysis['recorded_performance'] = recorded_performance(db, analysis)
     except Exception as exc:
         runtime_logger.exception('build_consensus_analysis 失败: %s', exc)
         return jsonify({'error': f'分析失败: {exc}'}), 500
     return jsonify({**analysis, 'scope': scope})
+
+
+@app.route('/api/consensus/validation', methods=['GET'])
+@login_required
+def api_consensus_validation():
+    from services.consensus_validation import build_consensus_validation
+    from services.pc28_history_cache import history_cache_for
+    try:
+        scope, user_id = _resolve_consensus_scope(request.args.get('scope'))
+    except PermissionError as exc:
+        return jsonify({'error': str(exc)}), 403
+    lottery_type = request.args.get('lottery_type') or 'jingcai_football'
+    if lottery_type not in ('pc28', 'jingcai_football'):
+        return jsonify({'error': '当前只支持竞彩足球和 PC28'}), 400
+    try:
+        window = _resolve_consensus_window(request.args.get('window'), default_days=7 if lottery_type == 'pc28' else 30)
+        # Bound the interactive replay; the CLI supports explicit larger windows.
+        window = min(90, window or 90)
+        evaluation_days = int(request.args.get('evaluation_days') or 7)
+        if not 1 <= evaluation_days <= 30:
+            raise ValueError('验证窗口必须为 1 到 30 天')
+    except (TypeError, ValueError):
+        return jsonify({'error': '验证窗口必须为 1 到 30 天'}), 400
+    cache_key = ('consensus-validation-v2', scope, user_id, lottery_type, window, evaluation_days)
+    def build():
+        return build_consensus_validation(db, user_id=user_id, lottery_type=lottery_type,
+                                          window_days=window, evaluation_days=evaluation_days), 60
+    try:
+        result = history_cache_for(db).get_or_build(cache_key, build)
+    except Exception:
+        runtime_logger.exception('共识逐期验证失败')
+        return jsonify({'error': '逐期验证失败，请稍后重试'}), 500
+    return jsonify({**result, 'scope': scope})
 
 
 @app.route('/api/consensus/today-detail', methods=['GET'])
@@ -6684,14 +6725,14 @@ def export_pc28_best_pair_signals():
 @login_required
 def api_get_consensus_rules():
     """返回当前用户的规则与方案池漂移信息。"""
-    from services.consensus_rules_service import detect_pool_drift
+    from services.consensus_rules_service import detect_pool_drift, prepare_saved_rules
 
     user_id = get_current_user_id()
     lottery_type = normalize_lottery_type(request.args.get('lottery_type') or 'jingcai_football')
     if lottery_type not in ('jingcai_football', 'pc28'):
         return jsonify({'error': '当前只支持竞彩足球和 PC28 的规则功能'}), 400
 
-    rules_row = db.get_user_consensus_rules(user_id, lottery_type)
+    rules_row = prepare_saved_rules(db.get_user_consensus_rules(user_id, lottery_type))
     if not rules_row:
         return jsonify({'has_rules': False})
 
@@ -6721,7 +6762,7 @@ def api_get_consensus_rules():
 @login_required
 def api_generate_consensus_rules():
     """调 AI 生成规则并保存。"""
-    from services.consensus_rules_service import generate_consensus_rules, MIN_SAMPLE_COUNT
+    from services.consensus_rules_service import generate_consensus_rules, minimum_rule_samples
 
     data = request.get_json() or {}
     lottery_type = normalize_lottery_type(data.get('lottery_type') or 'jingcai_football')
@@ -6750,10 +6791,11 @@ def api_generate_consensus_rules():
         runtime_logger.exception('生成规则前构建共识分析失败: %s', exc)
         return jsonify({'error': f'分析失败: {exc}'}), 500
 
-    sample_count = int(analysis.get('settled_item_count') or 0)
-    if sample_count < MIN_SAMPLE_COUNT:
+    sample_count = int(analysis.get('sample_count') or 0)
+    minimum = minimum_rule_samples(lottery_type)
+    if sample_count < minimum:
         return jsonify({
-            'error': f'样本量不足（{sample_count} 条），至少需要 {MIN_SAMPLE_COUNT} 条已结算预测才能生成稳定的规则'
+            'error': f'样本量不足（{sample_count} 个独立事件），至少需要 {minimum} 个已结算事件才能分析规则'
         }), 400
 
     user_message = str(data.get('message') or '').strip()
@@ -6820,7 +6862,7 @@ def api_delete_consensus_rules():
 @login_required
 def api_score_consensus_rules():
     """对今日比赛跑一遍规则评分（不调 AI，纯静态）。"""
-    from services.consensus_rules_service import score_today_against_rules
+    from services.consensus_rules_service import score_today_against_rules, prepare_saved_rules
     from services.consensus_analysis_service import (
         _select_predictor_pool, _fetch_prediction_items,
         _fetch_pc28_predictions_as_items, _group_by_match
@@ -6832,7 +6874,7 @@ def api_score_consensus_rules():
     if lottery_type not in ('jingcai_football', 'pc28'):
         return jsonify({'error': '当前只支持竞彩足球和 PC28'}), 400
 
-    rules_row = db.get_user_consensus_rules(user_id, lottery_type)
+    rules_row = prepare_saved_rules(db.get_user_consensus_rules(user_id, lottery_type))
     if not rules_row:
         return jsonify({'has_rules': False, 'matched_matches': []})
 

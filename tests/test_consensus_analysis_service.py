@@ -96,6 +96,7 @@ class ConsensusAnalysisServiceTests(unittest.TestCase):
                 'prediction_payload': {'spf': spf, 'rqspf': rqspf},
                 'actual_payload': {'actual_spf': '胜', 'actual_rqspf': '胜'} if status == 'settled' else {},
                 'hit_payload': {'spf': hit_spf, 'rqspf': hit_rqspf},
+                'market_snapshot': {'version': 1, **(self.db.get_lottery_event_map('jingcai_football', [event_key])[event_key]['meta_payload'])},
                 'confidence': 0.7,
                 'reasoning_summary': 'test',
                 'raw_response': '{}',
@@ -189,7 +190,8 @@ class ConsensusAnalysisServiceTests(unittest.TestCase):
             and row['market_segment'] == 'all'
         )
         self.assertEqual(combo_row['match_total'], 2)
-        self.assertEqual(combo_row['total'], 6)
+        self.assertEqual(combo_row['total'], 2)
+        self.assertEqual(combo_row['prediction_total'], 6)
 
     def test_pc28_window_is_not_truncated_by_fallback_row_limit(self):
         predictor_ids = [
@@ -365,16 +367,16 @@ class ConsensusAnalysisServiceTests(unittest.TestCase):
             row for row in rqspf_rows
             if row['agree_count'] == 3
             and row['value'] == '胜'
-            and row['market_segment'] == 'rqspf:home_give:cover'
+            and row['market_segment'] == 'rqspf:-1:cover:low'
         )
         receive_row = next(
             row for row in rqspf_rows
             if row['agree_count'] == 3
             and row['value'] == '胜'
-            and row['market_segment'] == 'rqspf:home_receive:protected_win'
+            and row['market_segment'] == 'rqspf:+1:protected_win:low'
         )
-        self.assertEqual(give_row['market_segment_label'], '主让/让胜')
-        self.assertEqual(receive_row['market_segment_label'], '主受让/让胜')
+        self.assertEqual(give_row['market_segment_label'], '主让1球/让胜/低赔')
+        self.assertEqual(receive_row['market_segment_label'], '主受让1球/让胜/低赔')
 
         pair_segment_rows = analysis['pair_segment_combinations']['spf']
         pair_favorite_row = next(
@@ -389,9 +391,9 @@ class ConsensusAnalysisServiceTests(unittest.TestCase):
         predictor_give_row = next(
             row for row in predictor_segment_rows
             if row['value'] == '胜'
-            and row['market_segment'] == 'rqspf:home_give:cover'
+            and row['market_segment'] == 'rqspf:-1:cover:low'
         )
-        self.assertEqual(predictor_give_row['market_segment_label'], '主让/让胜')
+        self.assertEqual(predictor_give_row['market_segment_label'], '主让1球/让胜/低赔')
         self.assertEqual(predictor_give_row['total'], 1)
         self.assertEqual(predictor_give_row['hit'], 1)
 
@@ -408,13 +410,13 @@ class ConsensusAnalysisServiceTests(unittest.TestCase):
         self.assertEqual(today_spf['pair_breakdown']['source'], 'segment')
         self.assertEqual(today_spf['pair_breakdown']['market_segment'], 'spf:favorite:ultra_low')
         self.assertEqual(today_spf['pair_breakdown']['avg_rate'], 100.0)
-        self.assertEqual(today_spf['pair_breakdown']['total_sample'], 3)
+        self.assertEqual(today_spf['pair_breakdown']['total_sample'], 1)
         self.assertTrue(all(
             pair['source'] == 'segment'
             for pair in today_spf['pair_breakdown']['pairs']
         ))
-        self.assertEqual(today_rqspf['market_segment'], 'rqspf:home_give:cover')
-        self.assertEqual(today_rqspf['market_segment_label'], '主让/让胜')
+        self.assertEqual(today_rqspf['market_segment'], 'rqspf:-1:cover:low')
+        self.assertEqual(today_rqspf['market_segment_label'], '主让1球/让胜/低赔')
 
 
 if __name__ == '__main__':

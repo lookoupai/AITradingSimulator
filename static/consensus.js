@@ -6,11 +6,12 @@
     const LOTTERY_TYPE = document.body.dataset.lotteryType || 'jingcai_football';
     const LOTTERY_SLUG = LOTTERY_TYPE.replace(/_/g, '-');
     const LS_AI_CONFIG_KEY = 'consensus_ai_config';
-    const LS_INTRO_DISMISSED_KEY = 'consensus_intro_dismissed_v1';
+    const LS_INTRO_DISMISSED_KEY = 'consensus_intro_dismissed_v2';
 
     let currentAnalysis = null;
     let currentTodayDetail = null;  // /api/consensus/today-detail 返回的明细
     let chatHistory = [];
+    let analysisGeneration = 0;
 
     // ---------- DOM 引用 ----------
     const $ = (id) => document.getElementById(id);
@@ -93,6 +94,8 @@
     // ---------- 加载分析数据 ----------
     async function loadAnalysis() {
         const window_ = windowSelect.value;
+        const generation = ++analysisGeneration;
+        if ($('consensusValidation')) $('consensusValidation').textContent = '点击验证后比较三种方法。';
         poolMeta.textContent = '加载中...';
         resetChatHistory();
         try {
@@ -101,7 +104,9 @@
                 const err = await res.json().catch(() => ({}));
                 throw new Error(err.error || `HTTP ${res.status}`);
             }
-            currentAnalysis = await res.json();
+            const analysis = await res.json();
+            if (generation !== analysisGeneration) return;
+            currentAnalysis = analysis;
             renderAll();
             setupPairCopyEvents();
         } catch (e) {
@@ -123,6 +128,7 @@
     // ---------- 渲染 ----------
     function renderAll() {
         if (!currentAnalysis) return;
+        renderEvidence();
         renderPoolMeta();
         renderPoolChips();
         renderFieldChips();   // 必须在 renderPair / renderByCount 之前
@@ -146,7 +152,7 @@
         poolMeta.innerHTML = `
             <div>
                 <strong>${a.predictors.length}</strong> 个方案 ·
-                <strong>${a.sample_count}</strong> 场比赛样本 ·
+                <strong>${a.sample_count}</strong> 个独立事件 ·
                 <strong>${a.settled_item_count}</strong> 条已结算预测 ·
                 <strong>${a.pending_item_count}</strong> 条待结算
                 <span style="color:var(--muted,#888);margin-left:8px;">（窗口：${windowText}${archiveNote}）</span>
@@ -179,130 +185,102 @@
         poolChips.innerHTML = parts.join('');
     }
 
+    const EVIDENCE_LABELS = {
+        insufficient_sample: '独立样本不足', baseline_missing: '缺少比较基准',
+        positive_edge: '历史优势候选', negative_edge: '历史低于基准', no_edge: '暂无已证实优势'
+    };
+    const METHOD_LABELS = {majority: '多数票', quality: '质量加权', diversified: '相似度降权'};
+    function methodEntries(methods) { return ['majority', 'quality', 'diversified'].filter(key => methods[key]).map(key => [key, methods[key]]); }
+    function evidenceLabel(row) { return EVIDENCE_LABELS[row.evidence_status] || '待验证'; }
+    function evidenceClass(row) { return row.edge_confirmed ? 'good' : (row.evidence_status === 'negative_edge' ? 'low' : 'weak'); }
+    function intervalText(row) {
+        return row.ci_lower == null ? '区间暂无' : `95% 区间 ${fmtRate(row.ci_lower)}–${fmtRate(row.ci_upper)}`;
+    }
+    function evidenceCell(row) {
+        return `<span class="segment-rate ${evidenceClass(row)}">${fmtRate(row.rate)}</span>
+            <small class="evidence-caption">${intervalText(row)}<br>${evidenceLabel(row)}</small>`;
+    }
+    function renderEvidence() {
+        const coverage = currentAnalysis.market_snapshot_coverage;
+        $('consensusEvidenceNote').textContent = coverage
+            ? `预测时赔率快照：${coverage.available}/${coverage.total} 条。缺失快照的旧数据不用于赔率分层和优势判断。`
+            : '组合基准：小单／大双 26.9%，小双／大单 23.1%；大小、单双 50%。基于三球独立均匀假设。';
+        const recorded = currentAnalysis.recorded_performance || {};
+        const rows = [];
+        Object.entries(recorded.fields || {}).forEach(([field, methods]) => {
+            methodEntries(methods).forEach(([method, row]) => rows.push(`<tr><td>${escapeHtml(fieldLabelByKey(field))}</td>
+                <td>${METHOD_LABELS[method]}</td><td>${row.total}/${row.settled}</td><td>${fmtRate(row.rate)}</td>
+                <td>${fmtRate(row.baseline_rate)}</td><td>${intervalText(row)}</td></tr>`));
+        });
+        $('consensusRecorded').innerHTML = rows.length
+            ? `<p>实际记录 · 首次记录 ${escapeHtml(recorded.first_recorded_at)} UTC · 仅覆盖页面捕获事件</p>
+               <div class="table-wrap"><table class="data-table"><thead><tr><th>玩法</th><th>方法</th><th>有方向／已结算</th><th>命中率</th><th>方向基准</th><th>区间</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+            : '尚无实际记录。截止前打开页面后会保存首次共识，结果公布后在这里核对。';
+        const similarities = Object.entries(currentAnalysis.predictor_similarity || {}).flatMap(([field, pairs]) =>
+            pairs.filter(p => p.highly_similar).slice(0, 5).map(p => `<li>${escapeHtml(fieldLabelByKey(field))}：
+                ${escapeHtml(p.pair.map(predictorNameById).join(' + '))} · ${p.total} 个共同样本，${fmtRate(p.agreement_rate)} 预测相同</li>`));
+        $('consensusSimilarity').innerHTML = similarities.length ? `<ul>${similarities.join('')}</ul>` : '<p>暂未发现共同样本达 100 且一致率达 90% 的方案对。</p>';
+    }
+    async function runValidation() {
+        const button = $('consensusValidateBtn');
+        const target = $('consensusValidation');
+        const generation = analysisGeneration;
+        const params = new URLSearchParams({scope: SCOPE, lottery_type: LOTTERY_TYPE, window: windowSelect.value, evaluation_days: '7'});
+        button.disabled = true;
+        target.textContent = '正在逐期验证…';
+        try {
+            const res = await fetch(`/api/consensus/validation?${params}`);
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+            if (generation !== analysisGeneration) return;
+            const rows = Object.entries(data.fields || {}).flatMap(([field, info]) => methodEntries(info.methods).map(([method, row]) =>
+                `<tr><td>${escapeHtml(fieldLabelByKey(field))}</td><td>${METHOD_LABELS[method]}</td><td>${row.total}</td>
+                <td>${fmtRate(row.coverage * 100)}</td><td>${evidenceCell(row)}</td><td>${fmtRate(row.baseline_rate)}</td>
+                <td>${row.excess_rate == null ? '—' : (row.excess_rate >= 0 ? '+' : '') + row.excess_rate.toFixed(2) + ' 个百分点'}</td></tr>`));
+            target.innerHTML = `<p>历史回放 · 训练窗口 ${data.training_window_days} 天 · 计算截至 ${escapeHtml(data.as_of)} UTC</p>
+                <div class="table-wrap"><table class="data-table"><thead><tr><th>玩法</th><th>方法</th><th>信号数</th><th>覆盖率</th><th>实际命中率</th><th>方向基准</th><th>相对基准</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>
+                <p>使用当前方案池的已保存预测；样本预热和票数并列会跳过。缺少历史赔率时，竞彩的基准与优势留空。</p>`;
+        } catch (e) {
+            if (generation === analysisGeneration) target.textContent = '验证失败：' + e.message;
+        } finally { button.disabled = false; }
+    }
+
     function renderToday() {
         const recs = currentAnalysis.today_recommendations || [];
         const minAgree = parseInt(minAgreeSlider.value, 10);
         const minRate = parseInt(minRateSlider.value, 10);
-
         if (!recs.length) {
-            todayList.innerHTML = '<div class="empty-panel">今日暂无未结算的竞彩足球比赛预测，等数据同步后再看。</div>';
+            todayList.innerHTML = '<div class="empty-panel">当前暂无待结算预测。</div>';
             return;
         }
-
-        const cards = recs.map(rec => {
-            // 高亮：任一字段满足 agree>=minAgree 且同类历史或本场组合命中率达标
-            let highlight = false;
+        todayList.innerHTML = recs.map(rec => {
+            const highlight = rec.fields.some(f => f.consensus_value && f.edge_confirmed && f.agree_count >= minAgree && (f.historical_rate || 0) >= minRate);
             const fieldRows = rec.fields.map(f => {
                 const pb = f.pair_breakdown || {};
-                const pbReliable = (pb.total_sample || 0) >= (f.reliability_threshold || 20);
-                const coarseOk = f.is_reliable && (f.historical_rate || 0) >= minRate;
-                const pairOk = pbReliable && (pb.avg_rate || 0) >= minRate;
-                if (f.agree_count >= minAgree && (coarseOk || pairOk)) {
-                    highlight = true;
-                }
-
-                const supporters = (f.supporter_names || []).join('、');
-
-                // 粗粒度分组展示
-                let coarseHtml;
-                if (f.historical_rate == null || (f.historical_sample || 0) === 0) {
-                    coarseHtml = `<span class="rate-coarse na" title="历史上没有 ${f.agree_count} 个方案在该字段共同预测「${f.consensus_value}」的样本，无法判断可信度">⚠️ 无历史样本</span>`;
-                } else if (!f.is_reliable) {
-                    coarseHtml = `<span class="rate-coarse weak" title="只有 ${f.historical_sample} 条样本（少于 ${f.reliability_threshold}），数字可能是巧合，不可作为决策依据。请看下方"实际组合"。">⚠️ ${fmtRate(f.historical_rate)} <small>(n=${f.historical_sample}，样本不足)</small></span>`;
-                } else {
-                    const cls = (f.historical_rate || 0) >= 50 ? '' : 'low';
-                    coarseHtml = `<span class="rate-coarse ${cls}" title="${f.historical_sample} 条样本足够支撑这个数字，可作参考">${fmtRate(f.historical_rate)} <small>(n=${f.historical_sample})</small></span>`;
-                }
-
-                // 实际组合展示
-                let pairHtml = '';
-                if (pb && pb.pairs && pb.pairs.length) {
-                    const avgClass = (pb.avg_rate || 0) >= 50 ? 'good' : 'low';
-                    const reliableTag = pbReliable ? '' : '<small class="weak-tag">样本偏少</small>';
-                    const segmentCoverage = `${pb.segment_match_count || 0}/${pb.pairs.length}`;
-                    const sourceTag = pb.source === 'segment'
-                        ? `<small class="pair-source-tag">同盘口${segmentCoverage}：${escapeHtml(pb.market_segment_label || '盘口类型')}</small>`
-                        : '<small class="weak-tag">全部样本</small>';
-                    const pairItems = pb.pairs.map(p => {
-                        const names = (p.names || []).join(' + ');
-                        const cls = (p.rate || 0) >= 50 ? 'good' : 'low';
-                        const sourceText = p.source === 'segment' ? '同盘口' : '全部样本';
-                        return `<li><span class="pair-names">${escapeHtml(names)} <small>${sourceText}</small></span><span class="pair-rate ${cls}">${fmtRate(p.rate)} <small>(n=${p.total})</small></span></li>`;
-                    }).join('');
-                    pairHtml = `
-                        <details class="pair-breakdown" title="点击展开本场具体支持方案的两两组合历史命中率；优先使用同盘口类型，缺失时参考全部样本。">
-                            <summary>
-                                本场组合平均 <strong class="${avgClass}">${fmtRate(pb.avg_rate)}</strong>
-                                ${sourceTag}
-                                ${reliableTag}
-                                <span class="pair-summary-meta">最高 ${fmtRate(pb.max_rate)} · ${pb.pairs.length} 对组合</span>
-                            </summary>
-                            <ul class="pair-list">${pairItems}</ul>
-                        </details>
-                    `;
-                }
-
-                // 低命中风险展示：按本场各预测值分别显示，不只看多数共识值。
-                let lowHitHtml = '';
-                const lowHitItems = Object.values(f.low_hit_by_value || {})
-                    .sort((a, b) => (b.severity || 0) - (a.severity || 0) || rateSortValue(a.best_rate) - rateSortValue(b.best_rate));
-                if (lowHitItems.length) {
-                    const rows = lowHitItems.map(item => {
-                        const signals = (item.signals || []).map(signal => {
-                            const names = (signal.predictor_names || []).join(' + ');
-                            const nameText = names ? ` · ${escapeHtml(names)}` : '';
-                            return `
-                                <li>
-                                    <span>${escapeHtml(lowHitTypeLabel(signal.type))}${nameText}</span>
-                                    <span>${fmtRate(signal.rate)} <small>${signal.hit_matches || 0}/${signal.sample_matches || 0}场</small></span>
-                                </li>
-                            `;
-                        }).join('');
-                        const cls = lowHitClass(item.level);
-                        return `
-                            <details class="low-hit-item ${cls}">
-                                <summary>
-                                    <span class="low-hit-value">${escapeHtml(item.value)}</span>
-                                    <strong>${escapeHtml(item.level_label || '观察')}</strong>
-                                    <small>最低 ${fmtRate(item.best_rate)} · ${item.signal_count || 0} 条风险提示</small>
-                                </summary>
-                                <ul>${signals}</ul>
-                            </details>
-                        `;
-                    }).join('');
-                    lowHitHtml = `<div class="low-hit-panel">${rows}</div>`;
-                }
-
-                return `
-                    <div class="field-row">
-                        <div class="field-row-head">
-                            <div>
-                                <span class="field-label">${escapeHtml(f.field_label)}</span>
-                                <div class="field-supporters">${escapeHtml(supporters)}</div>
-                                <div class="field-supporters">${escapeHtml(f.market_segment_label || '全部样本')}</div>
-                            </div>
-                            <div class="consensus-pick">
-                                <span>${escapeHtml(f.consensus_value)}</span>
-                                <span class="agree">${f.agree_count}/${f.pool_size || f.agree_count}个方案</span>
-                            </div>
-                        </div>
-                        <div class="field-rate-row">
-                            <span class="rate-label" title="同类历史命中率：历史上「N 方案一致预测此值」的平均命中率，不区分是哪些方案。样本足时反映群体规律，样本少时仅供参考。">同类历史命中率</span>
-                            ${coarseHtml}
-                        </div>
-                        ${pairHtml}
-                        ${lowHitHtml}
-                    </div>
-                `;
+                const status = f.decision_status === 'market_conflict' ? '让球盘口不一致' : f.decision_status === 'tied' ? '票数并列' : evidenceLabel(f);
+                const pairHtml = pb.pairs && pb.pairs.length ? `<details class="pair-breakdown">
+                    <summary>实际方案对 · 去重后 ${pb.total_sample || 0} 个事件 · 命中 ${fmtRate(pb.avg_rate)}</summary>
+                    <p class="evidence-caption">${intervalText(pb)}。同一事件被多对方案引用时只计算一次；这些统计仍需后续验证。</p>
+                    <ul class="pair-list">${pb.pairs.map(p => `<li><span class="pair-names">${escapeHtml((p.names || []).join(' + '))}</span><span>${fmtRate(p.rate)} <small>(n=${p.total})</small></span></li>`).join('')}</ul>
+                </details>` : '';
+                const candidates = methodEntries(f.candidate_methods || {}).map(([method, choice]) => `${METHOD_LABELS[method]}：${choice.value || '无明确共识'}`).join(' · ');
+                const risks = Object.values(f.low_hit_by_value || {}).map(r => `<span>${escapeHtml(r.value)}：${escapeHtml(r.level_label)}，历史低于对应基准</span>`).join('；');
+                const distribution = Object.entries(f.all_predictions || {}).map(([v, info]) => `${v} ${info.count}票`).join(' · ');
+                return `<div class="field-row">
+                    <div class="field-row-head"><div><span class="field-label">${escapeHtml(f.field_label)}</span>
+                        <div class="field-supporters">${escapeHtml(distribution)}</div>
+                        <div class="field-supporters">${escapeHtml(f.market_segment_label || '全部样本')}</div></div>
+                        <div class="consensus-pick"><span>${escapeHtml(f.consensus_value || '无明确共识')}</span>
+                        <span class="agree">${escapeHtml(status)}</span></div></div>
+                    <div class="field-rate-row"><span class="rate-label">同类历史 · ${f.historical_sample || 0} 个独立事件</span>
+                        <span>${fmtRate(f.historical_rate)}</span></div>
+                    <p class="evidence-caption">${intervalText(f)} · 对应基准 ${fmtRate(f.baseline_rate)} · 尚未证明下一场优势</p>
+                    ${pairHtml}<p class="evidence-caption">比较观察：${escapeHtml(candidates)}</p>
+                    ${risks ? `<div class="low-hit-panel">${risks}</div>` : ''}
+                </div>`;
             }).join('');
-            return `
-                <div class="consensus-match-card ${highlight ? 'highlight' : ''}">
-                    <div class="match-title">${escapeHtml(rec.title || rec.event_key)}</div>
-                    ${fieldRows}
-                </div>
-            `;
-        });
-        todayList.innerHTML = cards.join('');
+            return `<div class="consensus-match-card ${highlight ? 'highlight' : ''}"><div class="match-title">${escapeHtml(rec.title || rec.event_key)}</div>${fieldRows}</div>`;
+        }).join('');
     }
 
     // ---------- 历史规律：tab 切换 ----------
@@ -337,10 +315,10 @@
     function renderFieldChips() {
         const fields = currentAnalysis.fields || [];
         if (!fields.length) return;
-        // 默认选中：竞彩有 rqspf 时优先 rqspf，否则用 fields[0]；PC28 只有 combo
+        // 默认选中：竞彩优先 rqspf，PC28 优先 combo。
         const findDefault = () => {
             if (fields.find(f => f.key === 'rqspf')) return 'rqspf';
-            return fields[0].key;
+            return fields.some(f => f.key === 'combo') ? 'combo' : fields[0].key;
         };
         if (!pairField || !fields.find(f => f.key === pairField)) pairField = findDefault();
         if (!byCountField || !fields.find(f => f.key === byCountField)) byCountField = findDefault();
@@ -447,18 +425,18 @@
             const [p1, p2] = r.pair;
             const pairIds = [p1, p2].filter(id => id != null).sort((a, b) => a - b);
             const predictorIds = pairIds.length === 2 ? pairIds : poolIds;
-            const url = buildBestPairConsensusUrl(predictorIds, 25, 20, windowDays, pairField);
+            const url = LOTTERY_TYPE === 'pc28' ? buildBestPairConsensusUrl(predictorIds, pairField === 'combo' ? 28 : 52, 300, windowDays, pairField) : null;
             return `
                 <tr>
                     <td>
                         ${escapeHtml(predictorNameById(p1))} + ${escapeHtml(predictorNameById(p2))}
-                        <button type="button" class="btn compact pair-copy-btn" data-url="${escapeHtml(url)}" title="复制此${escapeHtml(fieldLabelByKey(pairField || 'combo'))}共识导出链接（供 pc28touzhu 来源导入）">
+                        ${url ? `<button type="button" class="btn compact pair-copy-btn" data-url="${escapeHtml(url)}" title="复制此${escapeHtml(fieldLabelByKey(pairField || 'combo'))}共识导出链接（供 pc28touzhu 来源导入）">
                             <i class="bi bi-link-45deg"></i> 复制
-                        </button>
+                        </button>` : ''}
                     </td>
                     <td>${r.total}</td>
                     <td>${r.hit}</td>
-                    <td>${fmtRate(r.rate)}</td>
+                    <td>${evidenceCell(r)}</td>
                 </tr>
             `;
         }).join('');
@@ -493,9 +471,9 @@
             <tr>
                 <td>${r.agree_count}</td>
                 <td>${escapeHtml(r.value)}</td>
-                <td>${r.total}</td>
-                <td>${r.hit}</td>
-                <td>${fmtRate(r.rate)}</td>
+                <td>${r.match_total ?? r.total}</td>
+                <td>${r.match_hit ?? r.hit}</td>
+                <td>${evidenceCell(r)}</td>
             </tr>
         `).join('');
     }
@@ -520,7 +498,7 @@
             const sample = r.match_total == null ? r.total : r.match_total;
             const hit = r.match_hit == null ? r.hit : r.match_hit;
             const rate = r.match_rate == null ? r.rate : r.match_rate;
-            const rateClass = sample < 20 ? 'weak' : ((rate || 0) >= 50 ? 'good' : 'low');
+            const rateClass = evidenceClass(r);
             return `
                 <tr>
                     <td><span class="segment-chip">${escapeHtml(r.market_segment_label || r.market_segment || '未分类')}</span></td>
@@ -546,7 +524,7 @@
         }
         pairSegmentTableBody.innerHTML = rows.map(r => {
             const [p1, p2] = r.pair || [];
-            const rateClass = (r.total || 0) < 20 ? 'weak' : ((r.rate || 0) >= 50 ? 'good' : 'low');
+            const rateClass = evidenceClass(r);
             return `
                 <tr>
                     <td>${escapeHtml(predictorNameById(p1))} + ${escapeHtml(predictorNameById(p2))}</td>
@@ -581,7 +559,7 @@
         perPredictorTableBody.innerHTML = rows.map(p => {
             const fieldCells = fields.map(f => {
                 const m = (p.metrics && p.metrics[f.key]) || { rate: null, hit: 0, total: 0 };
-                return `<td>${fmtRate(m.rate)}</td><td>${m.hit || 0}/${m.total || 0}</td>`;
+                return `<td>${evidenceCell(m)}<small class="evidence-caption">方向基准 ${fmtRate(m.baseline_rate)}</small></td><td>${m.hit || 0}/${m.total || 0}</td>`;
             }).join('');
             return `
                 <tr>
@@ -604,7 +582,7 @@
             return;
         }
         predictorSegmentTableBody.innerHTML = rows.map(r => {
-            const rateClass = (r.total || 0) < 20 ? 'weak' : ((r.rate || 0) >= 50 ? 'good' : 'low');
+            const rateClass = evidenceClass(r);
             return `
                 <tr>
                     <td>${escapeHtml(r.predictor_name || predictorNameById(r.predictor_id))}</td>
@@ -979,6 +957,8 @@
     }
 
     // ============= "我的规则" 模块 =============
+    $('consensusValidateBtn')?.addEventListener('click', runValidation);
+
     const rulesPanel = $('myRulesPanel');
     const rulesGenerateBtn = $('rulesGenerateBtn');
     const rulesGenerateBtnText = $('rulesGenerateBtnText');
@@ -1055,7 +1035,7 @@
 
         // Summary
         const summary = rules.summary || '（AI 未生成整体描述）';
-        const meta = `生成于 ${rules.created_at || ''} · 模型 ${rules.generated_by_model || '未知'} · 基于 ${rules.sample_count || 0} 条样本`;
+        const meta = `更新于 ${rules.updated_at || rules.created_at || ''} · 模型 ${rules.generated_by_model || '未知'} · 基于 ${rules.sample_count || 0} 条样本`;
         rulesSummary.innerHTML = `
             <div>${escapeHtml(summary)}</div>
             <div class="rules-meta">${escapeHtml(meta)}</div>
@@ -1086,6 +1066,7 @@
                             <span class="rule-badge field">${escapeHtml(fieldLabel)}</span>
                             <span class="rule-badge confidence-${escapeHtml(conf)}">${escapeHtml(confLabel)}</span>
                             ${scorableBadge}
+                            <span class="rule-badge">${rule.needs_revalidation ? '需重新验证' : '尚未前向验证'}</span>
                         </span>
                     </div>
                     <div class="rule-condition">${escapeHtml(rule.condition_natural || '')}</div>
